@@ -1,7 +1,8 @@
 # Setting up your mail app
 
 Every mail app needs the same five facts. Replace `imap.example.com` with the name you gave the bridge
-(or `localhost` if you run it on your own computer).
+(or `127.0.0.1` if you run it on your own computer; prefer that to the word `localhost`, which some apps resolve to an IPv6
+address that Docker on a Mac does not serve).
 
 | | Value |
 |---|---|

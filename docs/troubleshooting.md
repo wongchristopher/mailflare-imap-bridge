@@ -28,6 +28,11 @@ docker compose exec bridge bridge config show
    been issued yet: see the next section.
 3. A **self-made certificate** is only trusted by devices you installed it on. Phones need a real certificate.
 4. Use the **full email address** as the user name, not just the part before the `@`.
+5. **"Connection Insecure" or an untrusted-certificate warning** with a certificate you made yourself: your computer
+   has not been told to trust it. Do the trust step in the README (for macOS, `sudo security add-trusted-cert ...`), then
+   quit and reopen the mail app and try again.
+6. **Works with `127.0.0.1` but not with `localhost`** (typical on a Mac running Docker): the app resolved `localhost`
+   to the IPv6 address `::1`, which Docker for Mac accepts but does not serve. Use `127.0.0.1` as the server name.
 
 ## The certificate is not issued (Let's Encrypt)
 

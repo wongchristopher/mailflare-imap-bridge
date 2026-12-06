@@ -147,7 +147,7 @@ failed sends are reported. Step-by-step instructions with copy-and-paste setting
 ## B. Quick start: just on this computer
 
 Same idea, but nothing is exposed to the internet and no domain name is needed. Mail apps on this computer connect
-to `localhost`. You need your own certificate, which takes one command.
+to `127.0.0.1`. You need your own certificate, which takes one command.
 
 ```sh
 mkdir mailflare-imap-bridge && cd mailflare-imap-bridge
@@ -182,7 +182,9 @@ Your mail app will not trust a certificate you made yourself, so tell your compu
 - **Linux:** copy it to `/usr/local/share/ca-certificates/mailflare-bridge.crt` and run `sudo update-ca-certificates`.
   (Thunderbird keeps its own list: accept the certificate when it asks.)
 
-Then add the account with server `localhost`, ports 993 and 465, as in the table above.
+Then add the account with server **`127.0.0.1`** (type the numbers, not the word `localhost`), ports 993 and 465, as in
+the table above. On a Mac, `localhost` can fail in Mail because it tries the IPv6 address first and does not retry the
+IPv4 one; `127.0.0.1` always works, and the certificate above covers it.
 
 ---
 
