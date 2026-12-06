@@ -7,7 +7,7 @@ Mailflare is mail on Cloudflare Workers. It has a web app, but ordinary mail app
 Mailflare does not. This bridge sits in between: your mail apps talk IMAP/SMTP to the bridge, and the bridge talks
 to Mailflare for you.
 
-<p align="center"><img src="docs/architecture.png" width="440" alt="Your mail apps connect to the bridge with IMAP and SMTP over TLS; the bridge talks to Mailflare over HTTPS and JMAP; an optional webhook tells the bridge about new mail"></p>
+<p align="center"><img src="docs/overview.png" width="440" alt="Your mail apps connect to the bridge with IMAP and SMTP over TLS; the bridge talks to Mailflare over HTTPS and JMAP; an optional webhook tells the bridge about new mail"></p>
 
 *Your mail apps talk ordinary IMAP and SMTP to the bridge. The bridge talks to Mailflare over HTTPS. If you turn on the
 [webhook](docs/webhook.md), Mailflare also tells the bridge the moment new mail arrives.*
