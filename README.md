@@ -7,10 +7,24 @@ Mailflare is mail on Cloudflare Workers. It has a web app, but ordinary mail app
 Mailflare does not. This bridge sits in between: your mail apps talk IMAP/SMTP to the bridge, and the bridge talks
 to Mailflare for you.
 
+```mermaid
+flowchart LR
+  subgraph devices["Your devices"]
+    apps["Mail apps<br/>Apple Mail · Thunderbird<br/>Outlook · phones"]
+  end
+  subgraph server["Your server or computer"]
+    bridge["mailflare-imap-bridge<br/>(one small Docker container)"]
+  end
+  subgraph cf["Cloudflare"]
+    mf["Your Mailflare<br/>(Workers)"]
+  end
+  apps <-->|"IMAP and SMTP over TLS<br/>(your app password)"| bridge
+  bridge <-->|"HTTPS · JMAP"| mf
+  mf -.->|"optional webhook:<br/>new mail right now"| bridge
 ```
- your mail apps  ──IMAP / SMTP──►  mailflare-imap-bridge  ──HTTPS──►  your Mailflare
- (Apple Mail, Thunderbird, ...)    (one small Docker container)       (on Cloudflare)
-```
+
+*Your mail apps talk ordinary IMAP and SMTP to the bridge. The bridge talks to Mailflare over HTTPS. If you turn on the
+[webhook](docs/webhook.md), Mailflare also tells the bridge the moment new mail arrives.*
 
 > **Unofficial.** This is a community project. It is not made, endorsed or supported by the Mailflare project.
 
