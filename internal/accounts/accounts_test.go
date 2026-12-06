@@ -111,13 +111,13 @@ func TestWatch(t *testing.T) {
 		func(a []string) { changes <- a }, func(err error) { errs <- err })
 
 	time.Sleep(30 * time.Millisecond)
-	os.WriteFile(path, []byte("a@example.com\nbroken\n"), 0o644)
+	replaceFile(path, "a@example.com\nbroken\n")
 	select {
 	case <-errs:
 	case <-time.After(2 * time.Second):
 		t.Fatal("no error for a broken file")
 	}
-	os.WriteFile(path, []byte("a@example.com\nb@example.com\n"), 0o644)
+	replaceFile(path, "a@example.com\nb@example.com\n")
 	select {
 	case got := <-changes:
 		if !slices.Equal(got, []string{"a@example.com", "b@example.com"}) {
@@ -144,7 +144,7 @@ func TestWatchFilesNoticesAnyFile(t *testing.T) {
 	changes := make(chan []string, 4)
 	go WatchFiles(ctx, []string{a, b}, 10*time.Millisecond, cur, load, func(l []string) { changes <- l }, func(error) {})
 	time.Sleep(50 * time.Millisecond)
-	os.WriteFile(b, []byte("zz"), 0o600) // only the second file changes
+	replaceFile(b, "zz") // only the second file changes
 	select {
 	case l := <-changes:
 		if !slices.Equal(l, []string{"x@example.com", "zz@example.com"}) {
@@ -152,5 +152,18 @@ func TestWatchFilesNoticesAnyFile(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("change in the second file not noticed")
+	}
+}
+
+// replaceFile swaps a file's contents in one step (temp file, then rename), as the bridge
+// does itself. os.WriteFile truncates first, and a watcher polling every few
+// milliseconds can read the file empty in between.
+func replaceFile(path, content string) {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+		panic(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		panic(err)
 	}
 }
