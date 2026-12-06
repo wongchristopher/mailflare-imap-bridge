@@ -1,0 +1,9 @@
+.git
+.github
+.env
+bridge.toml
+tls
+data
+docs
+recordings
+*.md

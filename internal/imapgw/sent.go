@@ -1,0 +1,104 @@
+package imapgw
+
+import (
+	"bytes"
+	"net/mail"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Sent bookkeeping. Mailflare rebuilds a sent message (attachments
+// lost, new Message-ID) and files that in Sent, while the mail app APPENDs its own
+// complete copy to Sent after sending. So after a submission the bridge keeps the
+// client's bytes, hides Mailflare's rebuild from the IMAP view, and:
+//   - when the client APPENDs a message with the same Message-ID, files that copy
+//     as the Sent message (same Mailflare email, the client's bytes);
+//   - otherwise, after sentHold, shows the message in Sent from the client's bytes.
+
+const (
+	sentHold     = 3 * time.Minute
+	maxPending   = 50
+	maxPendingMB = 64
+)
+
+type pendingSent struct {
+	messageID string // the client's Message-ID, as in its APPENDed copy
+	emailID   string // Mailflare's Sent email
+	raw       []byte
+	at        time.Time
+}
+
+type sentTracker struct {
+	mu      sync.Mutex
+	pending []*pendingSent
+}
+
+func normID(id string) string { return strings.ToLower(strings.TrimSpace(id)) }
+
+// add records a submission, dropping the oldest entries beyond the caps.
+func (t *sentTracker) add(p *pendingSent) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.pending = append(t.pending, p)
+	size := func() (n int) {
+		for _, q := range t.pending {
+			n += len(q.raw)
+		}
+		return
+	}
+	for len(t.pending) > maxPending || (len(t.pending) > 1 && size() > maxPendingMB<<20) {
+		t.pending = t.pending[1:]
+	}
+}
+
+// holds reports whether Mailflare's email is a submission waiting for its APPEND.
+func (t *sentTracker) holds(emailID string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, p := range t.pending {
+		if p.emailID == emailID {
+			return true
+		}
+	}
+	return false
+}
+
+// take removes and returns the submission whose client Message-ID is messageID.
+func (t *sentTracker) take(messageID string) (*pendingSent, bool) {
+	id := normID(messageID)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for i, p := range t.pending {
+		if normID(p.messageID) == id {
+			t.pending = append(t.pending[:i], t.pending[i+1:]...)
+			return p, true
+		}
+	}
+	return nil, false
+}
+
+// expired removes and returns submissions held longer than sentHold.
+func (t *sentTracker) expired(now time.Time) []*pendingSent {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var out, keep []*pendingSent
+	for _, p := range t.pending {
+		if now.Sub(p.at) >= sentHold {
+			out = append(out, p)
+		} else {
+			keep = append(keep, p)
+		}
+	}
+	t.pending = keep
+	return out
+}
+
+// messageIDOf reads the Message-ID header of a raw message.
+func messageIDOf(raw []byte) string {
+	msg, err := mail.ReadMessage(bytes.NewReader(raw))
+	if err != nil {
+		return ""
+	}
+	return msg.Header.Get("Message-ID")
+}

@@ -1,0 +1,17 @@
+# your settings and secrets
+.env
+/bridge.toml
+tls/
+data/
+*.pem
+*.key
+
+# build and test output
+/bin/
+/dist/
+/recordings/
+
+# editors and OS
+.DS_Store
+.idea/
+.vscode/

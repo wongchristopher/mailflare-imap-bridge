@@ -1,0 +1,49 @@
+# Runs the bridge from the published image. See README.md for the step-by-step setup.
+#
+#   cp bridge.example.toml bridge.toml     (then edit it: your Mailflare address, mail addresses, TLS)
+#   docker compose up -d
+#
+# Optional settings go in a file named .env next to this one (see .env.example).
+services:
+  bridge:
+    image: ghcr.io/OWNER/mailflare-imap-bridge:latest
+    # To build from a clone of the source instead of pulling the image, uncomment:
+    # build: .
+    container_name: mailflare-imap-bridge
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      # Mail apps connect to these. BIND_ADDR=127.0.0.1 (in .env) makes the bridge reachable from this
+      # computer only, which is what you want when you are trying it out or using it at home.
+      - "${BIND_ADDR:-0.0.0.0}:993:1993"   # IMAP over TLS: where mail apps read mail
+      - "${BIND_ADDR:-0.0.0.0}:143:1143"   # IMAP with STARTTLS: some mail apps try this first
+      - "${BIND_ADDR:-0.0.0.0}:465:1465"   # SMTP over TLS: where mail apps send mail
+      - "${BIND_ADDR:-0.0.0.0}:587:1587"   # SMTP with STARTTLS
+      # Let's Encrypt proves you own the host name by calling this port. Only used when tls.acme_domain
+      # is set. Behind a web server that already owns port 80, set ACME_HTTP_BIND=127.0.0.1:1080.
+      - "${ACME_HTTP_BIND:-80}:1080"
+      # Mailflare's new-mail webhook, only if you set webhook.https_addr (docs/webhook.md).
+      - "${WEBHOOK_HTTPS_BIND:-127.0.0.1:1443}:1443"
+      # Health check, this computer only.
+      - "127.0.0.1:9180:8080"
+    volumes:
+      - bridge-data:/data   # the bridge's local copy and index of your mail: keep it (losing it means a full resync)
+      - ${BRIDGE_CONFIG_FILE:-./bridge.toml}:/config/bridge.toml:ro
+      - ./tls:/tls:ro       # only for your own certificate files (fullchain.pem and privkey.pem)
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  bridge-data:

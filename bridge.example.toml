@@ -1,0 +1,67 @@
+# bridge.toml: the settings for mailflare-imap-bridge.
+#
+# Copy this file to bridge.toml and change the three things marked CHANGE ME. Everything else has a
+# sensible default and can stay commented out. Lines starting with # are ignored.
+#
+# An environment variable (BRIDGE_...) beats this file, which beats the built-in default.
+# Only the "accounts" list is picked up while the bridge runs; restart the bridge after other changes.
+# `bridge config show` prints the settings in effect and where each came from.
+
+# CHANGE ME (1 of 3): the address of your Mailflare install, where you sign in to its web page.
+# Must start with https:// and have no trailing slash.
+mailflare_url = "https://mail.example.com"
+
+# CHANGE ME (2 of 3): the mail addresses that should work in your mail apps. A mail app signs in with one
+# of these as its user name, plus a Mailflare app password. (`bridge accounts add you@example.com` also
+# works; both lists are served.) Removing an address deletes the bridge's local copy of that mailbox
+# after "removal_grace"; the mail in Mailflare is never touched.
+accounts = [
+  # "you@example.com",
+  # "you@example.org",
+]
+
+# The name mail apps use to reach this bridge. Only used to print instructions.
+# public_host = "imap.example.com"
+
+# How long to wait before deleting the bridge's local copy of an address you removed. "0" = at once.
+# removal_grace = "2m"
+# How often to ask Mailflare for changes. Default 20s (60s when the webhook is on).
+# poll_interval = "20s"
+# log_level = "info"          # debug | info | warn | error
+# log_file = "/data/bridge.log"   # also write the log to a file (rolled at 5 MB, one old copy kept)
+
+[tls]
+# CHANGE ME (3 of 3): how the bridge gets its TLS certificate. Mail apps refuse to connect without one.
+# Pick ONE of the two options below.
+#
+# Option A, a public server with a domain name: let the bridge get a free Let's Encrypt certificate itself.
+# Point a DNS record for the name at this machine first (docs/deployment.md), then uncomment:
+# acme_domain    = "imap.example.com"
+# acme_agree_tos = true         # yes, I accept Let's Encrypt's terms (https://letsencrypt.org/repository/)
+# acme_email     = "you@example.com"   # optional: Let's Encrypt emails you if renewal ever fails
+# acme_staging   = true         # optional: practise with test certificates first (mail apps will not trust them)
+#
+# Option B, your own certificate files (a home server, a LAN, or a certificate you already have). Put
+# fullchain.pem and privkey.pem in the "tls" folder next to docker-compose.yml. These two lines are
+# the defaults, so you do not need to uncomment them unless your files have other names:
+# cert_file = "/tls/fullchain.pem"
+# key_file  = "/tls/privkey.pem"
+
+[webhook]
+# Mailflare's new-mail webhook makes new mail appear within about a second. Run `bridge webhook`
+# for the setup steps. The secret is the whsec_... value Mailflare shows once when you create
+# the hook. Prefer the BRIDGE_WEBHOOK_SECRET environment variable if this file is shared or committed.
+# secret = "whsec_..."
+# https_addr = ":1443"         # serve the hook over HTTPS itself (no reverse proxy)
+
+[listen]
+# Addresses inside the container; the docker-compose.yml maps 993, 143, 465 and 587 onto these.
+# imaps = ":1993"
+# imap_starttls = ":1143"      # "off" to disable
+# smtps = ":1465"
+# smtp = ":1587"
+# health = ":8080"
+
+[debug]
+# Log raw IMAP traffic, passwords and message contents included. Never leave on.
+# imap_trace = false
