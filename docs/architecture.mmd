@@ -1,13 +1,8 @@
-flowchart LR
-  subgraph devices["Your devices"]
-    apps["Mail apps<br/>Apple Mail · Thunderbird<br/>Outlook · phones"]
-  end
-  subgraph server["Your server or computer"]
-    bridge["mailflare-imap-bridge<br/>(one small Docker container)"]
-  end
-  subgraph cf["Cloudflare"]
-    mf["Your Mailflare<br/>(Workers)"]
-  end
-  apps <-->|"IMAP and SMTP over TLS<br/>(your app password)"| bridge
+%%{init: {"flowchart": {"wrappingWidth": 480, "nodeSpacing": 40, "rankSpacing": 70}}}%%
+flowchart TB
+  apps["<b>Your mail apps</b><br/>Apple Mail · Thunderbird · Outlook · phones"]
+  bridge["<b>mailflare-imap-bridge</b><br/>one small Docker container"]
+  mf["<b>Your Mailflare</b><br/>on Cloudflare Workers"]
+  apps <-->|"IMAP and SMTP over TLS"| bridge
   bridge <-->|"HTTPS · JMAP"| mf
-  mf -.->|"optional webhook:<br/>new mail right now"| bridge
+  mf -.->|"optional webhook: new mail now"| bridge
