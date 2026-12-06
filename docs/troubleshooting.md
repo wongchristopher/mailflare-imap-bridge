@@ -16,7 +16,7 @@ docker compose exec bridge bridge config show
 | `no usable TLS certificate` | Set `tls.acme_domain` and `tls.acme_agree_tos = true`, **or** put `fullchain.pem` and `privkey.pem` in the `tls` folder. |
 | `set tls.acme_agree_tos = true` | You chose a Let's Encrypt certificate but did not accept its terms. |
 | `unknown field` / a TOML error | A setting name is mistyped. Misspelt settings are errors on purpose; check against `bridge.example.toml`. |
-| `address already in use` | Another program uses that port. Change the left side of the mapping in `docker-compose.yml` (for 80, use `ACME_HTTP_BIND`). |
+| `port is already allocated` or `address already in use` | Another program or container already uses that port (often a mail server, or an older copy of this bridge: `docker ps`). Stop it, or change the left-hand number of that port in `docker-compose.yml`, for example `"2993:1993"` (for port 80 use `ACME_HTTP_BIND`). Mail apps then use the new port. |
 | the container keeps restarting, nothing in the log | `docker compose config` shows whether `bridge.toml` is found; the file must exist next to `docker-compose.yml` before starting. |
 
 ## The mail app cannot connect

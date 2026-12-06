@@ -171,6 +171,9 @@ docker compose up -d
 curl -s http://127.0.0.1:9180/healthz
 ```
 
+> **Mac with Colima?** Colima only shares your home folder with Docker, so do this in a folder under your home
+> directory (for example `~/mailflare-imap-bridge`), not on an external volume. Docker Desktop has no such limit.
+
 Your mail app will not trust a certificate you made yourself, so tell your computer to trust it once:
 
 - **macOS:** `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain tls/fullchain.pem`

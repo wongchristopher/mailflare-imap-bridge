@@ -75,8 +75,10 @@ Run them with `docker compose exec bridge bridge ...`. `accounts add/remove` edi
 `curl http://127.0.0.1:9180/healthz` (from the server) returns JSON such as
 
 ```json
-{"status":"ok","version":"0.1.0","mailflare":"reachable","accounts":2,
+{"status":"ok","version":"v0.1.0","mailflare":"reachable","accounts":2,
  "webhook":{"configured":true,"deliveries":12,"rejectedSignatures":0,"sendFailures":0}}
 ```
 
-`status` is `ok` when the bridge is running; `mailflare` says whether it can reach your Mailflare.
+`status` is `ok` when the bridge can reach your Mailflare. If it cannot, `status` is `"degraded"`, `mailflare`
+holds the reason (for example a DNS lookup failure, which usually means a typo in `mailflare_url`), and the HTTP
+status is 503. `accounts` is the number of addresses being served.
