@@ -5,7 +5,7 @@ and any other mail app.**
 
 Mailflare is mail on Cloudflare Workers. It has a web app, but ordinary mail apps speak IMAP and SMTP, which
 Mailflare does not. This bridge sits in between: your mail apps talk IMAP/SMTP to the bridge, and the bridge talks
-to Mailflare for you.
+to Mailflare for you. ([Why is a bridge needed?](#why-is-a-bridge-needed))
 
 <p align="center"><img src="docs/overview.png" width="440" alt="Your mail apps connect to the bridge with IMAP and SMTP over TLS; the bridge talks to Mailflare over HTTPS and JMAP; an optional webhook tells the bridge about new mail"></p>
 
@@ -19,6 +19,25 @@ to Mailflare for you.
   that the bridge only checks against Mailflare and keeps in memory.
 - **Fast.** Optionally, Mailflare tells the bridge when mail arrives, so it shows up in your app within a second.
 - **Free software**, MIT licensed.
+
+---
+
+## Why is a bridge needed?
+
+Mail apps like Apple Mail and Thunderbird read mail over **IMAP**, a protocol where the app opens a long-lived TCP
+connection to a mail server (usually on port 993) and keeps it open. They send mail over **SMTP** the same way.
+
+Mailflare runs on Cloudflare Workers, and a Worker cannot be that kind of server:
+
+- **Workers answer HTTP requests.** They also handle WebSockets, scheduled jobs and incoming mail from Cloudflare
+  Email Routing. They cannot listen on an arbitrary TCP port such as 993, 143, 465 or 587.
+- **Cloudflare's normal proxy only carries web traffic.** That is why the bridge's DNS record must be "DNS only".
+- **IMAP is stateful.** The server keeps track of folders, message numbers and flags for every connected app. A
+  Worker is stateless and short-lived, so that does not map onto it directly.
+
+So Mailflare offers your mail over HTTPS (a JMAP-style API) for its web app. The bridge is a small program that does
+speak IMAP and SMTP. It keeps a local copy of your mailbox so mail apps stay fast, and it translates to and from
+Mailflare's API.
 
 ---
 
