@@ -6,7 +6,7 @@
 # Optional settings go in a file named .env next to this one (see .env.example).
 services:
   bridge:
-    image: ghcr.io/OWNER/mailflare-imap-bridge:latest
+    image: ghcr.io/wongchristopher/mailflare-imap-bridge:latest
     # To build from a clone of the source instead of pulling the image, uncomment:
     # build: .
     container_name: mailflare-imap-bridge

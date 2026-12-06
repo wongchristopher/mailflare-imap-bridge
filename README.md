@@ -77,8 +77,8 @@ On the server, in a new folder:
 
 ```sh
 mkdir mailflare-imap-bridge && cd mailflare-imap-bridge
-curl -fsSLO https://raw.githubusercontent.com/OWNER/mailflare-imap-bridge/main/docker-compose.yml
-curl -fsSL  https://raw.githubusercontent.com/OWNER/mailflare-imap-bridge/main/bridge.example.toml -o bridge.toml
+curl -fsSLO https://raw.githubusercontent.com/wongchristopher/mailflare-imap-bridge/main/docker-compose.yml
+curl -fsSL  https://raw.githubusercontent.com/wongchristopher/mailflare-imap-bridge/main/bridge.example.toml -o bridge.toml
 ```
 
 ### 5. Fill in `bridge.toml`
@@ -150,8 +150,8 @@ to `localhost`. You need your own certificate, which takes one command.
 
 ```sh
 mkdir mailflare-imap-bridge && cd mailflare-imap-bridge
-curl -fsSLO https://raw.githubusercontent.com/OWNER/mailflare-imap-bridge/main/docker-compose.yml
-curl -fsSL  https://raw.githubusercontent.com/OWNER/mailflare-imap-bridge/main/bridge.example.toml -o bridge.toml
+curl -fsSLO https://raw.githubusercontent.com/wongchristopher/mailflare-imap-bridge/main/docker-compose.yml
+curl -fsSL  https://raw.githubusercontent.com/wongchristopher/mailflare-imap-bridge/main/bridge.example.toml -o bridge.toml
 
 # a certificate for "localhost", valid for about two years (uses Docker, nothing to install)
 mkdir tls

@@ -19,7 +19,7 @@ address you use must also be listed under `accounts` in the bridge's `bridge.tom
 
 > The bridge has been tested with the open-source clients isync/mbsync, msmtp and swaks. The graphical apps below
 > all use standard IMAP and SMTP, so the settings are the same, but if one behaves oddly please
-> [open an issue](https://github.com/OWNER/mailflare-imap-bridge/issues) and say which app and version.
+> [open an issue](https://github.com/wongchristopher/mailflare-imap-bridge/issues) and say which app and version.
 
 ## Apple Mail (Mac)
 

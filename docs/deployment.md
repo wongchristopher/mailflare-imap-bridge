@@ -94,7 +94,7 @@ docker run -d --name mailflare-imap-bridge --restart unless-stopped \
   -v "$PWD/bridge.toml":/config/bridge.toml:ro \
   --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
   --memory 256m \
-  ghcr.io/OWNER/mailflare-imap-bridge:latest
+  ghcr.io/wongchristopher/mailflare-imap-bridge:latest
 ```
 
 (Add `-v "$PWD/tls":/tls:ro` if you use your own certificate files.)
