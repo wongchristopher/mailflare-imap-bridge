@@ -62,7 +62,7 @@ Do not start the bridge yet; the secret from step 2 goes in first.
    ```
    imap-hook.example.com {
        handle /hooks/mailflare {
-           reverse_proxy 127.0.0.1:9180
+           reverse_proxy 127.0.0.1:18080
        }
        respond 404
    }
@@ -75,7 +75,7 @@ Do not start the bridge yet; the secret from step 2 goes in first.
        listen 443 ssl;
        server_name imap-hook.example.com;
        # ssl_certificate and ssl_certificate_key for imap-hook.example.com go here
-       location = /hooks/mailflare { proxy_pass http://127.0.0.1:9180; }
+       location = /hooks/mailflare { proxy_pass http://127.0.0.1:18080; }
        location / { return 404; }
    }
    ```
@@ -115,7 +115,7 @@ docker compose up -d
 
    ```sh
    docker compose logs --tail 20 bridge
-   curl -s http://127.0.0.1:9180/healthz
+   docker compose exec bridge wget -qO- http://127.0.0.1:8080/healthz
    ```
 
    You should see `webhook received` in the log, and in the health output `"webhook":{"configured":true,"deliveries":1,...}`.

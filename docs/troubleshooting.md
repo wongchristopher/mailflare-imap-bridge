@@ -4,7 +4,7 @@ First look at what the bridge says:
 
 ```sh
 docker compose logs --tail 100 bridge
-curl -s http://127.0.0.1:9180/healthz
+docker compose exec bridge wget -qO- http://127.0.0.1:8080/healthz
 docker compose exec bridge bridge config show
 ```
 

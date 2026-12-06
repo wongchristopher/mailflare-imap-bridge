@@ -22,7 +22,7 @@ does not receive mail from the internet. Mailflare keeps doing that.
 | 80 | Let's Encrypt certificate (only with `acme_domain`) | the internet |
 | 443 | the webhook (only if the bridge serves it) | the internet |
 
-`127.0.0.1:9180` (health) is never published beyond the server. Check the cloud provider's own firewall too, not
+`127.0.0.1:18080` (health and webhook, `HEALTH_BIND` changes it) is never published beyond the server. Check the cloud provider's own firewall too, not
 just the one on the machine.
 
 The bridge limits failed logins per address. For more protection, tools like fail2ban can watch its JSON log.
@@ -89,7 +89,7 @@ normal.
 
 ```sh
 docker run -d --name mailflare-imap-bridge --restart unless-stopped \
-  -p 993:1993 -p 465:1465 -p 587:1587 -p 143:1143 -p 80:1080 -p 127.0.0.1:9180:8080 \
+  -p 993:1993 -p 465:1465 -p 587:1587 -p 143:1143 -p 80:1080 -p 127.0.0.1:18080:8080 \
   -v mailflare-imap-bridge-data:/data \
   -v "$PWD/bridge.toml":/config/bridge.toml:ro \
   --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \

@@ -36,7 +36,7 @@ Only the `accounts` list is picked up while the bridge runs. After any other cha
 | `listen.imap_starttls` | `BRIDGE_IMAP_STARTTLS_ADDR` | `:1143` | IMAP with STARTTLS (public port 143). `"off"` disables it. |
 | `listen.smtps` | `BRIDGE_SMTPS_ADDR` | `:1465` | SMTP over TLS (public port 465). |
 | `listen.smtp` | `BRIDGE_SMTP_ADDR` | `:1587` | SMTP with STARTTLS (public port 587). |
-| `listen.health` | `BRIDGE_HEALTH_ADDR` | `:8080` | `/healthz` and the webhook (published on `127.0.0.1:9180`). |
+| `listen.health` | `BRIDGE_HEALTH_ADDR` | `:8080` | `/healthz` and the webhook (published on `127.0.0.1:18080`). |
 | **`[debug]`** | | | |
 | `debug.imap_trace` | `BRIDGE_IMAP_TRACE` | `false` | Logs all IMAP traffic, **including passwords and message contents**. For debugging only; never leave on. |
 
@@ -55,6 +55,7 @@ Variables read by `docker-compose.yml` itself (put them in `.env`):
 | `BIND_ADDR` | `0.0.0.0` | Which address the mail ports listen on. `127.0.0.1` = this computer only. |
 | `ACME_HTTP_BIND` | `80` | Host side of the certificate-challenge port. `127.0.0.1:1080` when another web server owns port 80. |
 | `WEBHOOK_HTTPS_BIND` | `127.0.0.1:1443` | Host side of the webhook HTTPS port. `443` to publish it. |
+| `HEALTH_BIND` | `127.0.0.1:18080` | Host address for the health and webhook port. Change it if something else already uses 18080; a web server forwarding the webhook (docs/webhook.md) must point at the same address. |
 | `BRIDGE_CONFIG_FILE` | `./bridge.toml` | Which file to mount as the settings file. |
 
 ## Commands
@@ -72,7 +73,7 @@ Run them with `docker compose exec bridge bridge ...`. `accounts add/remove` edi
 
 ## Health check
 
-`curl http://127.0.0.1:9180/healthz` (from the server) returns JSON such as
+`docker compose exec bridge wget -qO- http://127.0.0.1:8080/healthz` returns JSON such as
 
 ```json
 {"status":"ok","version":"v0.1.0","mailflare":"reachable","accounts":2,

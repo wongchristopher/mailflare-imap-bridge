@@ -40,7 +40,7 @@ logs:
 	docker compose logs -f --tail=100
 
 health:
-	curl -fsS http://127.0.0.1:9180/healthz && echo
+	docker compose exec -T bridge wget -qO- http://127.0.0.1:8080/healthz && echo
 
 # Talk to your Mailflare with the app password from .env and print what the bridge would see.
 probe:

@@ -115,7 +115,8 @@ serving account   account=you@example.com
 The bridge asks Let's Encrypt for the certificate as soon as it starts; this usually takes under two minutes. Check it:
 
 ```sh
-curl -s http://127.0.0.1:9180/healthz        # {"status":"ok", "mailflare":"reachable", ...}
+docker compose exec bridge wget -qO- http://127.0.0.1:8080/healthz
+# {"accounts":1,"mailflare":"reachable","status":"ok",...}
 ```
 
 If something is off, see [Troubleshooting](docs/troubleshooting.md).
@@ -168,7 +169,7 @@ Edit `bridge.toml`: set `mailflare_url` and `accounts` (leave the `[tls]` option
 
 ```sh
 docker compose up -d
-curl -s http://127.0.0.1:9180/healthz
+docker compose exec bridge wget -qO- http://127.0.0.1:8080/healthz
 ```
 
 > **Mac with Colima?** Colima only shares your home folder with Docker, so do this in a folder under your home

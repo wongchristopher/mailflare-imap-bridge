@@ -41,7 +41,7 @@ func webhookCmd(out io.Writer) int {
 		fmt.Fprintln(out, "     a) no other web server on 443: set BRIDGE_WEBHOOK_HTTPS_ADDR=:1443 and WEBHOOK_HTTPS_BIND=443")
 		fmt.Fprintln(out, "        (the bridge uses its own certificate for the URL above), or")
 		fmt.Fprintln(out, "     b) behind Caddy: reverse_proxy only the hook path to the bridge's health port, e.g.")
-		fmt.Fprintf(out, "          handle %s { reverse_proxy 127.0.0.1:9180 }\n", webhook.Path)
+		fmt.Fprintf(out, "          handle %s { reverse_proxy 127.0.0.1:18080 }\n", webhook.Path)
 	}
 	fmt.Fprintln(out, "4. Use Mailflare's \"test\" button on the webhook: the bridge log shows \"webhook received\" and")
 	fmt.Fprintln(out, "   /healthz shows the delivery count.")

@@ -26,8 +26,9 @@ services:
       - "${ACME_HTTP_BIND:-80}:1080"
       # Mailflare's new-mail webhook, only if you set webhook.https_addr (docs/webhook.md).
       - "${WEBHOOK_HTTPS_BIND:-127.0.0.1:1443}:1443"
-      # Health check, this computer only.
-      - "127.0.0.1:9180:8080"
+      # Health check and webhook endpoint, this computer only. Change it with HEALTH_BIND (in .env) if another
+      # program on this machine already uses the port.
+      - "${HEALTH_BIND:-127.0.0.1:18080}:8080"
     volumes:
       - bridge-data:/data   # the bridge's local copy and index of your mail: keep it (losing it means a full resync)
       - ${BRIDGE_CONFIG_FILE:-./bridge.toml}:/config/bridge.toml:ro
