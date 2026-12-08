@@ -263,14 +263,29 @@ func (s *Store) EmailState(ctx context.Context) (string, error) {
 	return g.State, nil
 }
 
-// Download returns a message's raw RFC 5322 bytes.
+// MaxDownload is the most bytes Download reads for one message (Cloudflare Email
+// Routing accepts up to 25 MiB). Several messages are read at once and each is held
+// whole in memory, so a message of any size can't be allowed through. A variable for tests.
+var MaxDownload int64 = 25 << 20
+
+// ErrMessageTooLarge means a message is bigger than MaxDownload; it was not read in full.
+var ErrMessageTooLarge = errors.New("mailflare: message larger than the bridge will hold in memory")
+
+// Download returns a message's raw RFC 5322 bytes, reading at most MaxDownload of them.
 func (s *Store) Download(ctx context.Context, blobID string) ([]byte, error) {
 	body, err := s.c.Download(ctx, s.accountID, blobID)
 	if err != nil {
 		return nil, err
 	}
 	defer body.Close()
-	return io.ReadAll(body)
+	raw, err := io.ReadAll(io.LimitReader(body, MaxDownload+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > MaxDownload {
+		return nil, fmt.Errorf("%w (over %d bytes)", ErrMessageTooLarge, MaxDownload)
+	}
+	return raw, nil
 }
 
 // Changes is one poll's result.
