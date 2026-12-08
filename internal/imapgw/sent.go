@@ -3,6 +3,7 @@ package imapgw
 import (
 	"bytes"
 	"net/mail"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -101,4 +102,54 @@ func messageIDOf(raw []byte) string {
 		return ""
 	}
 	return msg.Header.Get("Message-ID")
+}
+
+// Submissions with an unknown outcome: Mailflare's EmailSubmission/set
+// has no idempotency key, so when a request fails after it may have reached Mailflare,
+// the bridge keeps the draft's id under the client's retry key and checks it before
+// sending a retry. Memory only: after a restart a retry is sent again.
+
+const (
+	doubtTTL = 24 * time.Hour
+	maxDoubt = 100
+)
+
+type doubt struct {
+	key, draftID string
+	at           time.Time
+}
+
+type doubtTracker struct {
+	mu   sync.Mutex
+	list []doubt
+}
+
+func (t *doubtTracker) add(key, draftID string, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.list = slices.DeleteFunc(t.list, func(d doubt) bool { return d.key == key || now.Sub(d.at) > doubtTTL })
+	t.list = append(t.list, doubt{key, draftID, now})
+	if len(t.list) > maxDoubt {
+		t.list = t.list[len(t.list)-maxDoubt:]
+	}
+}
+
+func (t *doubtTracker) get(key string) (doubt, bool) {
+	if key == "" {
+		return doubt{}, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, d := range t.list {
+		if d.key == key {
+			return d, true
+		}
+	}
+	return doubt{}, false
+}
+
+func (t *doubtTracker) remove(key string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.list = slices.DeleteFunc(t.list, func(d doubt) bool { return d.key == key })
 }

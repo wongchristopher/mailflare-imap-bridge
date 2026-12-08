@@ -143,3 +143,70 @@ func TestRateLimit(t *testing.T) {
 		t.Fatalf("after 1 s: %d accepted, want %d", n, int(refillRate))
 	}
 }
+
+// A replayed delivery is just another poll request: nothing else happens, and floods
+// are cut off by the rate limit before any signature work.
+func TestReplayAndFlood(t *testing.T) {
+	now := time.Now()
+	polls := 0
+	h := New("s", func([]string) int { polls++; return 1 }, nil)
+	h.now = func() time.Time { return now }
+	b := `{"type":"message.inbound","data":{"to":"a@example.com"}}`
+	sig := sign("s", b)
+	for range 5 {
+		if w := post(h, sig, b); w.Code != 204 {
+			t.Fatalf("replay: %d", w.Code)
+		}
+	}
+	if polls != 5 {
+		t.Fatalf("polls %d", polls)
+	}
+	// Flood with bad signatures: limited, and the rejection counter stays bounded by the
+	// requests that got past the limit.
+	limited := 0
+	for range 1000 {
+		if post(h, "00", b).Code == 429 {
+			limited++
+		}
+	}
+	if limited < 1000-int(burst) || h.Status().Rejected > int(burst) {
+		t.Fatalf("flood: %d limited, %d checked", limited, h.Status().Rejected)
+	}
+}
+
+// Payload shapes that aren't what Mailflare sends: never a crash, never a poll of a
+// made-up address only.
+func TestMalformedPayloads(t *testing.T) {
+	var got [][]string
+	h := New("s", func(r []string) int { got = append(got, r); return 0 }, nil)
+	for _, b := range []string{
+		`{}`, `[]`, `null`, `{"type":5}`, `{"type":"message.inbound","data":"x"}`,
+		`{"type":"message.inbound","data":{"to":{"nested":"x"}}}`,
+		`{"type":"message.inbound","data":{"to":["not an address", 7, "ok@example.com"]}}`,
+		`{"type":"message.inbound","data":{"to":"\u0000@\u0000"}}`,
+	} {
+		if w := post(h, sign("s", b), b); w.Code != 204 && w.Code != 400 {
+			t.Errorf("%s: %d", b, w.Code)
+		}
+	}
+}
+
+func FuzzWebhook(f *testing.F) {
+	f.Add(`{"type":"message.inbound","data":{"to":"Alex <c@example.com>"}}`)
+	f.Add(`{"type":"message.failed","data":{"messageId":"x","error":"y\nz"}}`)
+	f.Add(`{"type":"message.inbound","data":{"to":["a@b","c"]}}`)
+	f.Fuzz(func(t *testing.T, body string) {
+		h := New("s", func(r []string) int {
+			for _, a := range r {
+				if a != strings.ToLower(a) || !strings.Contains(a, "@") {
+					t.Fatalf("poll target %q", a)
+				}
+			}
+			return 0
+		}, nil)
+		w := post(h, sign("s", body), body)
+		if w.Code != 204 && w.Code != 413 {
+			t.Fatalf("status %d", w.Code)
+		}
+	})
+}

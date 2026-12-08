@@ -59,7 +59,7 @@ func TestSentBookkeeping(t *testing.T) {
 	// 1. Submission, then the client's APPEND with the same Message-ID: Mailflare's
 	// rebuild stays hidden, the APPEND becomes that Sent message with the client's bytes.
 	m1 := clientMessage(1, true)
-	id1, err := c.Submit(ctx, m1, "<c1@client>")
+	id1, err := c.Submit(ctx, m1, "<c1@client>", "k1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestSentBookkeeping(t *testing.T) {
 	// 3. Submission whose client never APPENDs: after the hold the message shows up in
 	// Sent from the client's bytes (attachment intact), once.
 	m2 := clientMessage(2, true)
-	id2, err := c.Submit(ctx, m2, "<c2@client>")
+	id2, err := c.Submit(ctx, m2, "<c2@client>", "k2")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -135,8 +135,13 @@ func TestWrites(t *testing.T) {
 	if err != nil || id == "" {
 		t.Fatalf("create: %q %v", id, err)
 	}
-	if _, err := s.CreateFolder(ctx, "receipts"); err == nil {
+	if _, err := s.CreateFolder(ctx, "Receipts"); err == nil {
 		t.Fatal("duplicate folder accepted")
+	}
+	// Mailflare's unique index (mailbox_id, name) compares exactly: a case variant is a
+	// different folder (the IMAP side refuses to create one, imapgw.nameTaken).
+	if _, err := s.CreateFolder(ctx, "receipts"); err != nil {
+		t.Fatalf("case variant: %v", err)
 	}
 	if _, err := s.CreateFolder(ctx, strings.Repeat("x", 81)); err == nil {
 		t.Fatal("81-char name accepted")

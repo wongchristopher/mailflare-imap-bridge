@@ -7,6 +7,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"time"
 
 	"mailflare-imap-bridge/internal/jmap"
 )
@@ -92,6 +93,33 @@ func (s *Store) mailboxes(ctx context.Context) ([]jmap.Mailbox, string, error) {
 	return g.List, g.State, nil
 }
 
+// FoldersStillThere asks Mailflare about folders a listing no longer showed, one by
+// one: it returns those that still exist below the address's root. A folder that is
+// neither returned nor reported missing is ErrIncomplete.
+func (s *Store) FoldersStillThere(ctx context.Context, ids []string) ([]string, error) {
+	var g jmap.GetResponse[jmap.Mailbox]
+	if err := s.call(ctx, "Mailbox/get", map[string]any{"ids": ids}, &g); err != nil {
+		return nil, err
+	}
+	answered := map[string]bool{}
+	for _, id := range g.NotFound {
+		answered[id] = true
+	}
+	var there []string
+	for _, m := range g.List {
+		answered[m.ID] = true
+		if m.ParentID != nil && *m.ParentID == s.rootID {
+			there = append(there, m.ID)
+		}
+	}
+	for _, id := range ids {
+		if !answered[id] {
+			return nil, fmt.Errorf("%w: Mailbox/get left out %s", ErrIncomplete, id)
+		}
+	}
+	return there, nil
+}
+
 // Folders returns the address's folders (every mailbox below its root; Mailflare
 // has one level) and the Mailbox state.
 func (s *Store) Folders(ctx context.Context) ([]jmap.Mailbox, string, error) {
@@ -119,38 +147,104 @@ func Descendants(all []jmap.Mailbox, root string) []jmap.Mailbox {
 	return out
 }
 
+// ErrIncomplete means Mailflare's answer left something out that the bridge asked for
+// (a short listing page, an email neither returned nor reported missing, an email in no
+// mailbox). The caller must retry: treating the gap as "gone" would expunge messages.
+var ErrIncomplete = errors.New("mailflare: incomplete answer")
+
+// listAttempts bounds how often ListFolder starts over because the folder kept shifting.
+const listAttempts = 5
+
 // ListFolder returns the IDs of every email in a folder, newest first.
+//
+// It pages by position, and each page after the first re-reads the last id of the page
+// before. Mail arriving at the top while the folder is listed pushes that id down: the
+// repeats are dropped. Mail leaving from above pushes it up past the page start, which
+// would skip ids at the boundary: the listing starts over. A page that ends before
+// Mailflare's own total is ErrIncomplete, never the end of the folder.
 func (s *Store) ListFolder(ctx context.Context, folderID string) ([]string, error) {
-	var ids []string
-	for pos := 0; ; pos += queryPage {
+	for range listAttempts {
+		ids, stable, err := s.listOnce(ctx, folderID)
+		if err != nil || stable {
+			return ids, err
+		}
+	}
+	return nil, fmt.Errorf("%w: folder %s kept changing while it was listed", ErrIncomplete, folderID)
+}
+
+func (s *Store) listOnce(ctx context.Context, folderID string) (ids []string, stable bool, err error) {
+	seen := map[string]bool{}
+	next := 0 // position after the last id read
+	for {
+		start := next
+		if len(ids) > 0 {
+			start-- // overlap by one
+		}
 		var qr jmap.QueryResponse
 		if err := s.call(ctx, "Email/query", map[string]any{
 			"filter":         map[string]any{"inMailbox": folderID},
 			"sort":           []map[string]any{{"property": "receivedAt", "isAscending": false}},
-			"position":       pos,
+			"position":       start,
 			"limit":          queryPage,
 			"calculateTotal": true,
 		}, &qr); err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		ids = append(ids, qr.IDs...)
-		if len(qr.IDs) < queryPage || (qr.Total != nil && len(ids) >= *qr.Total) {
-			return ids, nil
+		if qr.Total == nil {
+			return nil, false, fmt.Errorf("%w: Email/query of %s gave no total", ErrIncomplete, folderID)
+		}
+		page := qr.IDs
+		if len(ids) > 0 {
+			k := slices.Index(page, ids[len(ids)-1])
+			if k < 0 {
+				return nil, false, nil // shifted up (or the last id left): ids may have been skipped
+			}
+			page = page[k+1:]
+		}
+		for _, id := range page {
+			if !seen[id] {
+				seen[id] = true
+				ids = append(ids, id)
+			}
+		}
+		next = start + len(qr.IDs)
+		if len(qr.IDs) < queryPage {
+			if next < *qr.Total {
+				return nil, false, fmt.Errorf("%w: Email/query of %s stopped at %d of %d", ErrIncomplete, folderID, next, *qr.Total)
+			}
+			return ids, true, nil
 		}
 	}
 }
 
-// GetEmails fetches emails in batches. IDs Mailflare doesn't know (destroyed since)
-// are left out. The returned state is the Email state of the last batch.
+// GetEmails fetches emails in batches. IDs Mailflare reports as notFound (destroyed
+// since) are left out. Every other id must come back, in a mailbox: otherwise the
+// answer is ErrIncomplete. The returned state is the Email state of the last batch.
 func (s *Store) GetEmails(ctx context.Context, ids []string) ([]jmap.Email, string, error) {
 	var out []jmap.Email
 	state := ""
 	for i := 0; i < len(ids); i += getBatch {
+		batch := ids[i:min(i+getBatch, len(ids))]
 		var g jmap.GetResponse[jmap.Email]
 		if err := s.call(ctx, "Email/get", map[string]any{
-			"ids": ids[i:min(i+getBatch, len(ids))], "properties": emailProps,
+			"ids": batch, "properties": emailProps,
 		}, &g); err != nil {
 			return nil, "", err
+		}
+		answered := map[string]bool{}
+		for _, id := range g.NotFound {
+			answered[id] = true
+		}
+		for _, e := range g.List {
+			if len(e.MailboxIDs) == 0 {
+				return nil, "", fmt.Errorf("%w: Email/get gave %s without a mailbox", ErrIncomplete, e.ID)
+			}
+			answered[e.ID] = true
+		}
+		for _, id := range batch {
+			if !answered[id] {
+				return nil, "", fmt.Errorf("%w: Email/get left out %s", ErrIncomplete, id)
+			}
 		}
 		out = append(out, g.List...)
 		state = g.State
@@ -200,6 +294,9 @@ func (s *Store) Changes(ctx context.Context, emailState, mailboxState string) (C
 	var m jmap.ChangesResponse
 	if err := resp.Decode("m", &m); err != nil {
 		return Changes{}, changesErr(err)
+	}
+	if out.Email.NewState == "" || m.NewState == "" {
+		return Changes{}, fmt.Errorf("%w: changes without a new state", ErrIncomplete)
 	}
 	out.MailboxState = m.NewState
 	out.MailboxChanged = m.NewState != mailboxState
@@ -381,33 +478,51 @@ const (
 
 func (e *SubmitError) Error() string { return "mailflare: send refused: " + e.Msg }
 
+// SubmitUnknownError means the submission request failed in a way that leaves it
+// unknown whether Mailflare sent the message (the request may have arrived), and
+// asking Mailflare afterwards failed too. EmailSubmission/set has no idempotency key,
+// so the bridge must not simply submit again: DraftID tells, once Mailflare answers,
+// whether it went out (see DraftSent).
+type SubmitUnknownError struct {
+	DraftID string
+	Err     error
+}
+
+func (e *SubmitUnknownError) Error() string {
+	return "mailflare: unknown whether the message was sent (draft " + e.DraftID + "): " + e.Err.Error()
+}
+
+func (e *SubmitUnknownError) Unwrap() error { return e.Err }
+
+// resolveTimeout bounds the check after a failed submission; it runs even when the
+// caller's context has run out (the send itself may have used it all up).
+const resolveTimeout = 30 * time.Second
+
+// DraftSent tells whether a submitted draft was sent: Mailflare removes a draft it
+// sends (and files its own copy in Sent), so a draft that is gone or no longer in
+// Drafts was sent, and one still in Drafts was not.
+func (s *Store) DraftSent(ctx context.Context, draftID, draftsFolderID string) (bool, error) {
+	emails, _, err := s.GetEmails(ctx, []string{draftID})
+	if err != nil {
+		return false, err
+	}
+	return len(emails) == 0 || !emails[0].MailboxIDs[draftsFolderID], nil
+}
+
 // Submit sends raw as this address: it imports the message as a draft and submits
-// it (Mailflare then rebuilds and sends it, filing its own copy in Sent), and
-// returns the ID of the Sent email. If the submission fails, the draft is removed
-// again. Errors are *SubmitError when Mailflare answered, otherwise transport errors.
+// it (Mailflare then rebuilds and sends it, filing its own copy in Sent), and returns
+// the ID of the Sent email. Errors are *SubmitError when Mailflare refused,
+// *SubmitUnknownError when it may have sent it, otherwise errors that mean it was not
+// sent (and no draft is left behind).
+//
+// The EmailSubmission/set request is never repeated. If it fails, the draft tells
+// whether it went out: sent means success (with an empty Sent email ID: the answer that
+// carried it was lost); not sent means the draft is removed and the error returned.
 func (s *Store) Submit(ctx context.Context, draftsFolderID string, raw []byte) (string, error) {
-	var ids jmap.GetResponse[struct {
-		ID    string `json:"id"`
-		Email string `json:"email"`
-	}]
-	idCall, _ := jmap.NewCall("Identity/get", "i", map[string]any{"accountId": s.accountID})
-	resp, err := s.c.Call(ctx, append(slices.Clone(using), jmap.CapSubmission), idCall)
+	identity, err := s.identity(ctx)
 	if err != nil {
 		return "", err
 	}
-	if err := resp.Decode("i", &ids); err != nil {
-		return "", err
-	}
-	identity := ""
-	for _, i := range ids.List {
-		if strings.EqualFold(i.Email, s.address) {
-			identity = i.ID
-		}
-	}
-	if identity == "" {
-		return "", &SubmitError{SubmitBadSender, "no sending identity for " + s.address}
-	}
-
 	draft, err := s.ImportDraft(ctx, draftsFolderID, raw, true)
 	if err != nil {
 		var me *jmap.MethodError
@@ -417,6 +532,9 @@ func (s *Store) Submit(ctx context.Context, draftsFolderID string, raw []byte) (
 				kind = SubmitTooLarge
 			}
 			return "", &SubmitError{kind, me.Error()}
+		}
+		if errors.Is(err, jmap.ErrTooLarge) {
+			return "", &SubmitError{SubmitTooLarge, err.Error()}
 		}
 		return "", err
 	}
@@ -429,16 +547,20 @@ func (s *Store) Submit(ctx context.Context, draftsFolderID string, raw []byte) (
 	sub, _ := jmap.NewCall("EmailSubmission/set", "s", map[string]any{"accountId": s.accountID, "create": map[string]any{
 		"s": map[string]any{"identityId": identity, "emailId": draft},
 	}})
-	resp, err = s.c.Call(ctx, append(slices.Clone(using), jmap.CapSubmission), sub)
+	resp, err := s.c.Call(ctx, append(slices.Clone(using), jmap.CapSubmission), sub)
 	if err == nil {
 		err = resp.Decode("s", &r)
+		var me *jmap.MethodError
+		if errors.As(err, &me) { // the whole call was refused: nothing was sent
+			s.removeDraft(ctx, draft)
+			return "", &SubmitError{SubmitRefused, me.Error()}
+		}
 	}
 	if err != nil {
-		// Unknown whether it was sent; leave the draft (deleting it could hide a sent mail).
-		return "", err
+		return s.afterFailedSubmit(ctx, draftsFolderID, draft, err)
 	}
 	if e, ok := r.NotCreated["s"]; ok {
-		_ = s.DestroyEmails(ctx, []string{draft}) // not sent: don't leave the draft behind
+		s.removeDraft(ctx, draft) // not sent: don't leave the draft behind
 		kind := SubmitRefused
 		switch {
 		case e.Type == "invalidProperties" && slices.Contains(e.Properties, "identityId"):
@@ -449,4 +571,53 @@ func (s *Store) Submit(ctx context.Context, draftsFolderID string, raw []byte) (
 		return "", &SubmitError{kind, e.Error()}
 	}
 	return r.Created["s"].EmailID, nil
+}
+
+// afterFailedSubmit finds out, by looking at the draft, whether a submission whose
+// request failed went out.
+func (s *Store) afterFailedSubmit(ctx context.Context, draftsFolderID, draft string, err error) (string, error) {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), resolveTimeout)
+	defer cancel()
+	sent, rerr := s.DraftSent(rctx, draft, draftsFolderID)
+	switch {
+	case rerr != nil:
+		return "", &SubmitUnknownError{DraftID: draft, Err: err}
+	case sent:
+		return "", nil
+	}
+	s.removeDraft(rctx, draft)
+	return "", err
+}
+
+// removeDraft deletes a draft that was not sent (best effort: a leftover draft is
+// visible to the user and harmless).
+func (s *Store) removeDraft(ctx context.Context, id string) {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), resolveTimeout)
+	defer cancel()
+	_ = s.DestroyEmails(rctx, []string{id})
+}
+
+// RemoveDraft deletes a draft that DraftSent said was not sent.
+func (s *Store) RemoveDraft(ctx context.Context, id string) { s.removeDraft(ctx, id) }
+
+// identity returns the sending identity for this address.
+func (s *Store) identity(ctx context.Context) (string, error) {
+	var ids jmap.GetResponse[struct {
+		ID    string `json:"id"`
+		Email string `json:"email"`
+	}]
+	idCall, _ := jmap.NewCall("Identity/get", "i", map[string]any{"accountId": s.accountID})
+	resp, err := s.c.Call(ctx, append(slices.Clone(using), jmap.CapSubmission), idCall)
+	if err != nil {
+		return "", err
+	}
+	if err := resp.Decode("i", &ids); err != nil {
+		return "", err
+	}
+	for _, i := range ids.List {
+		if strings.EqualFold(i.Email, s.address) {
+			return i.ID, nil
+		}
+	}
+	return "", &SubmitError{SubmitBadSender, "no sending identity for " + s.address}
 }

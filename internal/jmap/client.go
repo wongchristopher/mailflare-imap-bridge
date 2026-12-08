@@ -30,6 +30,9 @@ const (
 // every app password when the account password or 2FA changes.
 var ErrUnauthorized = errors.New("jmap: unauthorized (app password wrong or revoked)")
 
+// ErrTooLarge means Mailflare refused an upload or request as too large (HTTP 413).
+var ErrTooLarge = errors.New("jmap: too large")
+
 // RateLimitError means Mailflare answered HTTP 429 and the client's own retries ran out.
 type RateLimitError struct {
 	RetryAfter time.Duration // what Mailflare asked for (0 if it didn't say)
@@ -346,11 +349,13 @@ func (c *Client) send(req *http.Request) (*http.Response, error) {
 	req.SetBasicAuth(c.Username, c.Password)
 	req.Header.Set("Accept", "application/json")
 	ctx := req.Context()
+	hc := *c.HTTP
+	hc.CheckRedirect = sameOrigin
 	for attempt := 0; ; attempt++ {
 		if err := c.pace(ctx); err != nil {
 			return nil, err
 		}
-		resp, err := c.HTTP.Do(req)
+		resp, err := hc.Do(req)
 		if err != nil {
 			return nil, err
 		}
@@ -379,6 +384,24 @@ func (c *Client) send(req *http.Request) (*http.Response, error) {
 			req.Body = body
 		}
 	}
+}
+
+// ErrForeignRedirect means Mailflare redirected a request elsewhere than its own origin.
+var ErrForeignRedirect = errors.New("jmap: redirect to another origin refused")
+
+// sameOrigin follows a redirect only to the same scheme, host and port. Go's client keeps
+// the Authorization header on a redirect to the same host name even on another port or
+// from https to http, which would hand the app password to another service or send it
+// in the clear. Mailflare only redirects within itself (/.well-known/jmap -> /jmap/session).
+func sameOrigin(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("jmap: too many redirects")
+	}
+	from := via[0].URL
+	if req.URL.Scheme != from.Scheme || req.URL.Host != from.Host {
+		return fmt.Errorf("%w: %s", ErrForeignRedirect, req.URL.Redacted())
+	}
+	return nil
 }
 
 func (c *Client) doJSON(req *http.Request, v any) error { return c.doJSONBody(req, nil, v) }
@@ -414,6 +437,9 @@ func statusError(resp *http.Response) error {
 	case resp.StatusCode == http.StatusTooManyRequests:
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return &RateLimitError{RetryAfter: retryAfter(resp), Body: string(bytes.TrimSpace(snippet))}
+	case resp.StatusCode == http.StatusRequestEntityTooLarge:
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("%w: HTTP 413: %s", ErrTooLarge, bytes.TrimSpace(snippet))
 	case resp.StatusCode >= 300:
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, bytes.TrimSpace(snippet))

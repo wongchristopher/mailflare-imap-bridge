@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"slices"
 	"sync"
 	"time"
@@ -24,8 +25,18 @@ import (
 // unknown message as a no-op, so replaying after a crash is safe.
 
 const (
-	createBatch      = 50 // messages per MessagesCreated, so a big first sync shows up progressively
-	downloadWorkers  = 3  // Mailflare allows 4 concurrent requests per client; leave one for IMAP cache misses
+	createBatch     = 50 // messages per MessagesCreated, so a big first sync shows up progressively
+	downloadWorkers = 3  // Mailflare allows 4 concurrent requests per client; leave one for IMAP cache misses
+)
+
+// batchBytes caps the message bytes of one batch: each is held in memory (raw, parsed,
+// and gluon's copy) until gluon has it, and the bridge runs in 192 MB. Once a batch
+// reaches it no new download starts, so a batch holds at most batchBytes plus the
+// downloads already running. A variable for tests.
+var batchBytes = 16 << 20
+
+// Retry pacing after a failed sync. Variables, not constants, so tests can shrink them.
+var (
 	maxErrorBackoff  = 5 * time.Minute
 	firstErrorBackof = 5 * time.Second
 )
@@ -41,6 +52,9 @@ type known struct {
 	K uint8  `json:"k"` // kSeen | kFlagged
 }
 
+// errCorruptState means the sync state file exists but can't be decoded.
+var errCorruptState = errors.New("sync state corrupt")
+
 type syncState struct {
 	EmailState   string            `json:"emailState"`
 	MailboxState string            `json:"mailboxState"`
@@ -50,9 +64,75 @@ type syncState struct {
 
 // engine is the per-connector sync state, guarded by mu (the engine goroutine and
 // gluon's flag write-through both touch Messages).
+//
+// Client writes race with polls: a poll may read Mailflare just before a client's MOVE,
+// EXPUNGE or STORE and apply that old answer just after it, undoing it on every client
+// until the next poll. So each client write records the emails it changed under a new
+// generation (touched); a sync pass notes the generation before it reads Mailflare and
+// leaves alone, for a fresh read in the next poll (recheck), every email touched since.
 type engine struct {
-	mu sync.Mutex
-	st syncState
+	mu        sync.Mutex
+	st        syncState
+	gen       uint64
+	touched   map[string]uint64 // email id -> generation of the client's last write to it
+	recheck   map[string]bool   // emails to read again in the next poll
+	deferSent bool              // new Sent emails were held back during a submission
+}
+
+// readGen starts a sync pass: it returns the current write generation (and forgets
+// older writes, which can't affect this or any later pass).
+func (c *Connector) readGen() uint64 {
+	c.eng.mu.Lock()
+	defer c.eng.mu.Unlock()
+	clear(c.eng.touched)
+	return c.eng.gen
+}
+
+// touchLocked records a client write to ids; eng.mu must be held.
+func (c *Connector) touchLocked(ids ...string) {
+	c.eng.gen++
+	if c.eng.touched == nil {
+		c.eng.touched = map[string]uint64{}
+	}
+	for _, id := range ids {
+		c.eng.touched[id] = c.eng.gen
+	}
+}
+
+// staleLocked reports whether the client wrote to id after generation gen; if so the
+// id is read again in the next poll. eng.mu must be held.
+func (c *Connector) staleLocked(id string, gen uint64) bool {
+	if c.eng.touched[id] <= gen {
+		return false
+	}
+	if c.eng.recheck == nil {
+		c.eng.recheck = map[string]bool{}
+	}
+	c.eng.recheck[id] = true
+	return true
+}
+
+// takeRecheck returns (and clears) the emails waiting for a fresh read.
+func (c *Connector) takeRecheck() []string {
+	c.eng.mu.Lock()
+	defer c.eng.mu.Unlock()
+	var out []string
+	for id := range c.eng.recheck {
+		out = append(out, id)
+	}
+	clear(c.eng.recheck)
+	return out
+}
+
+func (c *Connector) addRecheck(ids []string) {
+	c.eng.mu.Lock()
+	defer c.eng.mu.Unlock()
+	if c.eng.recheck == nil {
+		c.eng.recheck = map[string]bool{}
+	}
+	for _, id := range ids {
+		c.eng.recheck[id] = true
+	}
 }
 
 func (c *Connector) loadState() error {
@@ -67,7 +147,8 @@ func (c *Connector) loadState() error {
 		return err
 	}
 	if err := json.Unmarshal(data, &c.eng.st); err != nil {
-		return fmt.Errorf("%s: %w", c.opts.StatePath, err)
+		c.eng.st = salvageState(data)
+		return fmt.Errorf("%w: %s: %v", errCorruptState, c.opts.StatePath, err)
 	}
 	if c.eng.st.Folders == nil {
 		c.eng.st.Folders = map[string]Folder{}
@@ -76,6 +157,36 @@ func (c *Connector) loadState() error {
 		c.eng.st.Messages = map[string]known{}
 	}
 	return nil
+}
+
+// Entries of a sync state file, as json.Marshal writes them.
+var (
+	salvageMessage = regexp.MustCompile(`"((?:[^"\\]|\\.){1,256})":(\{"f":"(?:[^"\\]|\\.)*","k":\d+\})`)
+	salvageFolder  = regexp.MustCompile(`\{"ID":"(?:[^"\\]|\\.)*","Name":\[(?:"(?:[^"\\]|\\.)*",?)*\],"Attr":"(?:[^"\\]|\\.)*","Role":"(?:[^"\\]|\\.)*"\}`)
+)
+
+// salvageState recovers the folders and messages still readable in a damaged state
+// file, with no JMAP states (so a full sync follows). They are what gluon was told
+// about: the full sync then removes those Mailflare no longer has, which it could not
+// do from an empty state. An entry that only looks intact is harmless: the full sync
+// reads every listed message from Mailflare, and a delete of a message gluon doesn't
+// have does nothing.
+func salvageState(data []byte) syncState {
+	st := syncState{Folders: map[string]Folder{}, Messages: map[string]known{}}
+	for _, m := range salvageMessage.FindAllSubmatch(data, -1) {
+		var id string
+		var k known
+		if json.Unmarshal(append(append([]byte{'"'}, m[1]...), '"'), &id) == nil && json.Unmarshal(m[2], &k) == nil && id != "" {
+			st.Messages[id] = k
+		}
+	}
+	for _, m := range salvageFolder.FindAll(data, -1) {
+		var f Folder
+		if json.Unmarshal(m, &f) == nil && f.ID != "" {
+			st.Folders[f.ID] = f
+		}
+	}
+	return st
 }
 
 func (c *Connector) saveState() error {
@@ -92,10 +203,33 @@ func (c *Connector) saveState() error {
 // sync (first time, or when Mailflare can't give changes), then polls for changes.
 // gluon must already know the user (AddUser/LoadUser) so updates get applied.
 func (c *Connector) Run(ctx context.Context) error {
-	if err := c.loadState(); err != nil {
-		return err
-	}
 	backoff := firstErrorBackof
+	for {
+		err := c.loadState()
+		if err == nil {
+			break
+		}
+		if errors.Is(err, errCorruptState) {
+			// Start over with a full sync from what could be salvaged. gluon keeps every
+			// message under its Mailflare id, so UIDs survive; a message deleted in
+			// Mailflare whose entry was lost in the damage may linger until it changes.
+			bad := c.opts.StatePath + ".corrupt"
+			c.eng.mu.Lock()
+			salvaged := len(c.eng.st.Messages)
+			c.eng.mu.Unlock()
+			c.log.Error("sync state unreadable; set aside, doing a full sync", "err", err, "setAside", bad, "messagesSalvaged", salvaged)
+			_ = os.Rename(c.opts.StatePath, bad)
+			break
+		}
+		c.log.Error("can't read the sync state; retrying", "err", err, "in", backoff)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, maxErrorBackoff)
+	}
+	backoff = firstErrorBackof
 	for ctx.Err() == nil {
 		// Take the login signal before checking for a login: one landing in between
 		// would otherwise close the channel we are about to wait on.
@@ -201,6 +335,8 @@ func (c *Connector) apply(ctx context.Context, updates ...imap.Update) error {
 // bumped: messages keep their UIDs.
 func (c *Connector) fullSync(ctx context.Context, s *mailflare.Store) error {
 	start := time.Now()
+	gen := c.readGen()
+	c.takeRecheck() // the full listing reads everything anyway
 	// Take the states before listing: changes made during the listing are then
 	// replayed by the next poll, which is harmless.
 	estate, err := s.EmailState(ctx)
@@ -225,14 +361,15 @@ func (c *Connector) fullSync(ctx context.Context, s *mailflare.Store) error {
 			}
 		}
 	}
-	if err := c.applyEmails(ctx, s, order, true); err != nil {
+	if err := c.applyEmails(ctx, s, order, true, gen); err != nil {
 		return err
 	}
-	// Whatever gluon was told about and is no longer listed is gone.
+	// Whatever gluon was told about and is no longer listed is gone (unless a client
+	// created or changed it after the listing started: the next poll reads it again).
 	c.eng.mu.Lock()
 	var gone []string
 	for id := range c.eng.st.Messages {
-		if _, ok := where[id]; !ok {
+		if _, ok := where[id]; !ok && !c.staleLocked(id, gen) {
 			gone = append(gone, id)
 		}
 	}
@@ -250,8 +387,15 @@ func (c *Connector) fullSync(ctx context.Context, s *mailflare.Store) error {
 
 // poll applies Email/changes (paging while hasMoreChanges) and re-reads the folders
 // when the Mailbox state moved.
-func (c *Connector) poll(ctx context.Context, s *mailflare.Store) error {
+func (c *Connector) poll(ctx context.Context, s *mailflare.Store) (err error) {
+	again := c.takeRecheck() // emails a client wrote to while the last pass read them
+	defer func() {
+		if err != nil {
+			c.addRecheck(again)
+		}
+	}()
 	for {
+		gen := c.readGen()
 		c.eng.mu.Lock()
 		estate, mstate := c.eng.st.EmailState, c.eng.st.MailboxState
 		c.eng.mu.Unlock()
@@ -264,9 +408,16 @@ func (c *Connector) poll(ctx context.Context, s *mailflare.Store) error {
 				return err
 			}
 		}
-		if err := c.applyEmails(ctx, s, append(slices.Clone(ch.Email.Created), ch.Email.Updated...), false); err != nil {
+		ids := append(slices.Clone(ch.Email.Created), ch.Email.Updated...)
+		for _, id := range again {
+			if !slices.Contains(ids, id) && !slices.Contains(ch.Email.Destroyed, id) {
+				ids = append(ids, id)
+			}
+		}
+		if err := c.applyEmails(ctx, s, ids, false, gen); err != nil {
 			return err
 		}
+		again = nil
 		if err := c.deleteMessages(ctx, ch.Email.Destroyed); err != nil {
 			return err
 		}
@@ -310,6 +461,38 @@ func (c *Connector) syncFolders(ctx context.Context, s *mailflare.Store) ([]Fold
 	c.eng.mu.Lock()
 	old := c.eng.st.Folders
 	c.eng.mu.Unlock()
+	// Mailflare's system folders can't be deleted: a listing without one of them (or
+	// without an Inbox at all) is a bad answer, and applying it would delete folders,
+	// with every message in them, from every client.
+	have := map[string]bool{}
+	for _, f := range folders {
+		have[f.Role] = true
+	}
+	if !have["inbox"] {
+		return nil, "", fmt.Errorf("%w: Mailflare listed no Inbox for %s", mailflare.ErrIncomplete, c.addr)
+	}
+	for _, f := range old {
+		if f.Role != "" && !have[f.Role] {
+			return nil, "", fmt.Errorf("%w: Mailflare listed no %s folder for %s", mailflare.ErrIncomplete, f.Role, c.addr)
+		}
+	}
+	// A user folder can be deleted, but a listing that merely left one out would delete
+	// it, with every message in it, from every client: ask about each one first.
+	var vanished []string
+	for id := range old {
+		if !slices.ContainsFunc(folders, func(f Folder) bool { return f.ID == id }) {
+			vanished = append(vanished, id)
+		}
+	}
+	if len(vanished) > 0 {
+		there, err := s.FoldersStillThere(ctx, vanished)
+		if err != nil {
+			return nil, "", err
+		}
+		if len(there) > 0 {
+			return nil, "", fmt.Errorf("%w: Mailbox/get listed no %v for %s, but they exist", mailflare.ErrIncomplete, there, c.addr)
+		}
+	}
 	var updates []imap.Update
 	now := map[string]Folder{}
 	for _, f := range folders {
@@ -346,7 +529,7 @@ func boolInt(b bool) int {
 // downloaded and created, moved ones moved, and flag changes sent only when \Seen or
 // \Flagged really changed (gluon's flag update replaces the whole flag set, so it
 // would also wipe local-only flags like \Answered).
-func (c *Connector) applyEmails(ctx context.Context, s *mailflare.Store, ids []string, progress bool) error {
+func (c *Connector) applyEmails(ctx context.Context, s *mailflare.Store, ids []string, progress bool, gen uint64) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -360,8 +543,13 @@ func (c *Connector) applyEmails(ctx context.Context, s *mailflare.Store, ids []s
 	var updates []imap.Update
 	var gone []string
 	changed := map[string]known{}
+	stale := false
 	for _, e := range emails {
 		if c.sent.holds(e.ID) { // a submission waiting for the client's APPEND to Sent
+			continue
+		}
+		if c.staleLocked(e.ID, gen) { // a client changed it after we read it
+			stale = true
 			continue
 		}
 		k, inScope := c.knownOf(e, folders)
@@ -370,6 +558,11 @@ func (c *Connector) applyEmails(ctx context.Context, s *mailflare.Store, ids []s
 		case !inScope && had: // moved to another address, or to a folder we don't show
 			gone = append(gone, e.ID)
 		case !inScope:
+		case !had && folders[k.F].Role == "sent" && c.submitting.Load() > 0:
+			// Possibly the copy Mailflare filed for a send still in flight, which must stay
+			// hidden until the client's APPEND (sent.go). Look again once it returns.
+			c.eng.recheck[e.ID] = true
+			c.eng.deferSent = true
 		case !had:
 			create = append(create, e)
 		case old.F != k.F:
@@ -381,6 +574,9 @@ func (c *Connector) applyEmails(ctx context.Context, s *mailflare.Store, ids []s
 		}
 	}
 	c.eng.mu.Unlock()
+	if stale {
+		c.PollNow()
+	}
 
 	if err := c.apply(ctx, updates...); err != nil {
 		return err
@@ -461,27 +657,43 @@ func flagSet(k known, folders map[string]Folder) imap.FlagSet {
 // createMessages downloads new messages (a few at a time) and creates them in
 // batches, recording each batch once gluon has it.
 func (c *Connector) createMessages(ctx context.Context, s *mailflare.Store, emails []jmap.Email, progress bool, cached map[string][]byte) error {
-	for start := 0; start < len(emails); start += createBatch {
+	for start := 0; start < len(emails); {
 		batch := emails[start:min(start+createBatch, len(emails))]
 		raws := make([][]byte, len(batch))
 		errs := make([]error, len(batch))
 		sem := make(chan struct{}, downloadWorkers)
 		var wg sync.WaitGroup
+		var mu sync.Mutex
+		var held int // bytes downloaded for this batch so far
+		n := 0       // downloads started
 		for i, e := range batch {
-			wg.Add(1)
 			sem <- struct{}{}
+			mu.Lock()
+			full := held >= batchBytes
+			mu.Unlock()
+			if full {
+				<-sem
+				break
+			}
+			n++
+			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				defer func() { <-sem }()
-				if raw, ok := cached[e.ID]; ok {
-					raws[i] = raw
-					return
+				raw, ok := cached[e.ID]
+				if !ok {
+					raw, errs[i] = s.Download(ctx, e.BlobID)
 				}
-				raws[i], errs[i] = s.Download(ctx, e.BlobID)
+				raws[i] = raw
+				mu.Lock()
+				held += len(raw)
+				mu.Unlock()
 			}()
 		}
 		wg.Wait()
-		if err := errors.Join(errs...); err != nil {
+		batch, raws = batch[:n], raws[:n]
+		start += n
+		if err := errors.Join(errs[:n]...); err != nil {
 			return err
 		}
 
@@ -515,7 +727,7 @@ func (c *Connector) createMessages(ctx context.Context, s *mailflare.Store, emai
 		}
 		c.eng.mu.Unlock()
 		if progress {
-			c.log.Info("sync progress", "created", start+len(batch), "of", len(emails))
+			c.log.Info("sync progress", "created", start, "of", len(emails))
 			if err := c.saveState(); err != nil {
 				return err
 			}
@@ -551,6 +763,7 @@ func (c *Connector) deleteMessages(ctx context.Context, ids []string) error {
 func (c *Connector) noteFlags(ids []imap.MessageID, bit uint8, on bool) {
 	c.eng.mu.Lock()
 	defer c.eng.mu.Unlock()
+	c.touchLocked(idStrings(ids)...)
 	for _, id := range ids {
 		k, ok := c.eng.st.Messages[string(id)]
 		if !ok {
@@ -589,6 +802,7 @@ func (c *Connector) folderByRole(role string) (Folder, bool) {
 func (c *Connector) noteMoved(ids []imap.MessageID, folder string) {
 	c.eng.mu.Lock()
 	defer c.eng.mu.Unlock()
+	c.touchLocked(idStrings(ids)...)
 	for _, id := range ids {
 		if k, ok := c.eng.st.Messages[string(id)]; ok {
 			k.F = folder
@@ -601,6 +815,7 @@ func (c *Connector) noteMoved(ids []imap.MessageID, folder string) {
 func (c *Connector) forgetMessages(ids []imap.MessageID) {
 	c.eng.mu.Lock()
 	defer c.eng.mu.Unlock()
+	c.touchLocked(idStrings(ids)...)
 	for _, id := range ids {
 		delete(c.eng.st.Messages, string(id))
 	}
