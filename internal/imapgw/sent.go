@@ -3,6 +3,7 @@ package imapgw
 import (
 	"bytes"
 	"net/mail"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -101,4 +102,92 @@ func messageIDOf(raw []byte) string {
 		return ""
 	}
 	return msg.Header.Get("Message-ID")
+}
+
+// Submissions with an unknown outcome: Mailflare's EmailSubmission/set
+// has no idempotency key, so when a request fails after it may have reached Mailflare,
+// the bridge keeps the draft's id under the client's retry key and checks it before
+// sending a retry. Memory only: after a restart a retry is sent again.
+
+const (
+	doubtTTL = 24 * time.Hour
+	maxDoubt = 100
+)
+
+type doubt struct {
+	key, draftID string
+	at           time.Time
+}
+
+type doubtTracker struct {
+	mu      sync.Mutex
+	list    []doubt
+	flights map[string]*flight
+}
+
+// flight is the one retry that is resolving a doubt. Others with the same key wait for
+// it: two retries must not both find the draft still in Drafts and both send it.
+type flight struct {
+	done chan struct{}
+	sent bool // the message went out (found sent, or the resend was accepted)
+}
+
+func (t *doubtTracker) add(key, draftID string, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.list = slices.DeleteFunc(t.list, func(d doubt) bool { return d.key == key || now.Sub(d.at) > doubtTTL })
+	t.list = append(t.list, doubt{key, draftID, now})
+	if len(t.list) > maxDoubt {
+		t.list = t.list[len(t.list)-maxDoubt:]
+	}
+}
+
+// get returns the doubt for key unless it is older than doubtTTL: after that an
+// identical message is a new send, not a retry.
+func (t *doubtTracker) get(key string, now time.Time) (doubt, bool) {
+	if key == "" {
+		return doubt{}, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, d := range t.list {
+		if d.key == key {
+			if now.Sub(d.at) > doubtTTL {
+				return doubt{}, false
+			}
+			return d, true
+		}
+	}
+	return doubt{}, false
+}
+
+func (t *doubtTracker) remove(key string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.list = slices.DeleteFunc(t.list, func(d doubt) bool { return d.key == key })
+}
+
+// join makes the caller the one resolving key's doubt (leader), or returns the flight
+// of whoever already is.
+func (t *doubtTracker) join(key string) (f *flight, leader bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if f, ok := t.flights[key]; ok {
+		return f, false
+	}
+	if t.flights == nil {
+		t.flights = map[string]*flight{}
+	}
+	f = &flight{done: make(chan struct{})}
+	t.flights[key] = f
+	return f, true
+}
+
+// finish ends the leader's flight and wakes the waiting retries.
+func (t *doubtTracker) finish(key string, f *flight, sent bool) {
+	t.mu.Lock()
+	f.sent = sent
+	delete(t.flights, key)
+	t.mu.Unlock()
+	close(f.done)
 }

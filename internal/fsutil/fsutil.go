@@ -7,7 +7,7 @@ import (
 )
 
 // WriteAtomic writes data to a temp file in the same directory and renames it over
-// path, so readers never see a half-written file.
+// path, so readers never see a half-written file; on failure the old file is untouched.
 func WriteAtomic(path string, data []byte, perm os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
@@ -32,6 +32,13 @@ func WriteAtomic(path string, data []byte, perm os.FileMode) error {
 	}
 	if err != nil {
 		os.Remove(tmp)
+		return err
 	}
-	return err
+	// Make the rename itself durable: after a power cut the directory could otherwise
+	// still name the old file (or none, for a new one).
+	if d, derr := os.Open(filepath.Dir(path)); derr == nil {
+		_ = d.Sync() // not supported everywhere; the data itself is synced above
+		d.Close()
+	}
+	return nil
 }

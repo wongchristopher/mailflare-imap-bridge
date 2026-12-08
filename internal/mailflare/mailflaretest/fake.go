@@ -5,6 +5,7 @@
 package mailflaretest
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 )
 
 const AccountID = "acct1"
@@ -58,14 +60,21 @@ type Server struct {
 	seq       int
 	floor     int
 	nextID    int
-	Calls     map[string]int // JMAP method -> count
+	Calls     map[string]int // JMAP method -> count of executed calls
 	Downloads int
 	// FailNext makes the next N API requests return HTTP 503.
 	FailNext int
 	// SuppressedRcpt lists addresses Mailflare refuses to send to.
 	SuppressedRcpt map[string]bool
 
-	subs []Submission
+	subs      []Submission
+	scoped    map[string][]string // extra app passwords -> the address roots they reach
+	pinned    map[string]bool     // email ids Email/set refuses to touch (partial batch failures)
+	downloads map[string]int      // email id -> downloads
+
+	faultMu sync.Mutex // guards faults (taken without mu: a gated request must not block the fake)
+	faults  []*Injected
+	gates   []*Gate
 }
 
 // Submission is one message sent through EmailSubmission/set.
@@ -79,7 +88,8 @@ type Submission struct {
 // New starts a fake with one address per entry of addrs ("Name <addr>"), each with
 // the six system folders. Mailbox IDs: "<n>" for roots, "<n>-inbox" etc. for folders.
 func New(password string, addrs ...string) *Server {
-	s := &Server{Password: password, emails: map[string]*Email{}, blobs: map[string][]byte{}, created: map[string]int{}, Calls: map[string]int{}}
+	s := &Server{Password: password, emails: map[string]*Email{}, blobs: map[string][]byte{}, created: map[string]int{}, Calls: map[string]int{},
+		scoped: map[string][]string{}, pinned: map[string]bool{}, downloads: map[string]int{}}
 	for i, a := range addrs {
 		root := strconv.Itoa(i + 1)
 		s.mailboxes = append(s.mailboxes, Mailbox{ID: root, Name: a})
@@ -89,7 +99,7 @@ func New(password string, addrs ...string) *Server {
 		}
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /.well-known/jmap", s.auth(s.session))
+	mux.HandleFunc("GET /.well-known/jmap", s.auth(s.sessionHandler))
 	mux.HandleFunc("POST /jmap/api", s.auth(s.api))
 	mux.HandleFunc("POST /jmap/upload/{acct}", s.auth(s.upload))
 	mux.HandleFunc("GET /jmap/download/{acct}/{blob}/{name}", s.auth(s.download))
@@ -97,19 +107,90 @@ func New(password string, addrs ...string) *Server {
 	return s
 }
 
+type scopeKey struct{}
+
+// scope is the set of address roots a request's app password reaches; nil: all of them.
+type scope map[string]bool
+
+func (sc scope) has(root string) bool { return sc == nil || sc[root] }
+
+func scopeOf(r *http.Request) scope { sc, _ := r.Context().Value(scopeKey{}).(scope); return sc }
+
+type injKey struct{}
+
+// endpointOp names the non-API endpoints for fault matching ("" for the JMAP API, whose
+// method names are only known after reading the body).
+func endpointOp(r *http.Request) string {
+	switch {
+	case r.URL.Path == "/.well-known/jmap":
+		return "session"
+	case strings.HasPrefix(r.URL.Path, "/jmap/upload/"):
+		return "upload"
+	case strings.HasPrefix(r.URL.Path, "/jmap/download/"):
+		return "download"
+	}
+	return ""
+}
+
+func injOf(r *http.Request) *Injected { i, _ := r.Context().Value(injKey{}).(*Injected); return i }
+
 func (s *Server) auth(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// Endpoint faults strike before the password is checked, as a network or
+		// Mailflare failure would: a wrong password can be held or failed too.
+		if op := endpointOp(r); op != "" {
+			inj, ok := s.before(w, r, []string{op})
+			if !ok {
+				return
+			}
+			r = r.WithContext(context.WithValue(r.Context(), injKey{}, inj))
+		}
 		_, p, ok := r.BasicAuth()
-		if !ok || p != s.Password {
+		s.mu.Lock()
+		var sc scope
+		valid := ok && p == s.Password && p != ""
+		if roots, isScoped := s.scoped[p]; ok && !valid && isScoped {
+			valid, sc = true, scope{}
+			for _, root := range roots {
+				sc[root] = true
+			}
+		}
+		s.mu.Unlock()
+		if !valid {
 			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 			return
 		}
-		h(w, r)
+		h(w, r.WithContext(context.WithValue(r.Context(), scopeKey{}, sc)))
 	}
 }
 
-func (s *Server) session(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, map[string]any{
+// SetPassword replaces the main app password (it reaches every address). The old one
+// stops working at once, as when Mailflare deletes app passwords.
+func (s *Server) SetPassword(p string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Password = p
+}
+
+// AddPassword adds an app password that reaches only the given address roots ("1", "2", ...).
+func (s *Server) AddPassword(p string, roots ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.scoped[p] = roots
+}
+
+// RevokeAll deletes every app password, as Mailflare does when the account password or
+// 2FA changes.
+func (s *Server) RevokeAll() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Password = ""
+	s.scoped = map[string][]string{}
+}
+
+func (s *Server) sessionHandler(w http.ResponseWriter, r *http.Request) {
+	inj := injOf(r)
+	resp := map[string]any{
 		"capabilities":    map[string]any{"urn:ietf:params:jmap:core": map[string]any{"maxObjectsInGet": 200}},
 		"accounts":        map[string]any{AccountID: map[string]any{"name": "fake", "isPersonal": true}},
 		"primaryAccounts": map[string]string{"urn:ietf:params:jmap:mail": AccountID},
@@ -119,35 +200,50 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 		"uploadUrl":       "/jmap/upload/{accountId}",
 		"eventSourceUrl":  "/jmap/eventsource",
 		"state":           "s1",
-	})
+	}
+	s.after(w, r, inj, resp, nil)
 }
 
 func (s *Server) download(w http.ResponseWriter, r *http.Request) {
+	inj := injOf(r)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.Downloads++
-	e, ok := s.emails[strings.TrimPrefix(r.PathValue("blob"), "b-")]
-	if !ok {
+	id := strings.TrimPrefix(r.PathValue("blob"), "b-")
+	e, found := s.emails[id]
+	if found && !scopeOf(r).has(s.rootOf(e.Mailbox)) {
+		found = false
+	}
+	var raw []byte
+	if found {
+		s.downloads[id]++
+		raw = slices.Clone(e.Raw)
+	}
+	s.mu.Unlock()
+	if !found {
 		http.NotFound(w, r)
 		return
 	}
-	w.Header().Set("Content-Type", "message/rfc822")
-	w.Write(e.Raw)
+	s.after(w, r, inj, nil, raw)
 }
+
+// MaxUpload is Mailflare's maxSizeUpload.
+const MaxUpload = 10 << 20
 
 func (s *Server) upload(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
+	inj := injOf(r)
+	if len(body) > MaxUpload {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		io.WriteString(w, `{"type":"urn:ietf:params:jmap:error:limit","limit":"maxSizeUpload","status":413}`)
+		return
+	}
 	s.mu.Lock()
 	s.nextBlob++
 	id := fmt.Sprintf("up%d", s.nextBlob)
 	s.blobs[id] = body
 	s.mu.Unlock()
-	writeJSON(w, map[string]any{"accountId": AccountID, "blobId": id, "type": r.Header.Get("Content-Type"), "size": len(body)})
-}
-
-func writeJSON(w http.ResponseWriter, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(v)
+	s.after(w, r, inj, map[string]any{"accountId": AccountID, "blobId": id, "type": r.Header.Get("Content-Type"), "size": len(body)}, nil)
 }
 
 func (s *Server) state() string { return fmt.Sprintf("c1:%d:fp", s.seq) }
@@ -276,36 +372,74 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 400)
 		return
 	}
+	var ops []string
+	for _, c := range req.MethodCalls {
+		var name string
+		json.Unmarshal(c[0], &name)
+		ops = append(ops, name)
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.FailNext > 0 {
 		s.FailNext--
+		s.mu.Unlock()
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	s.mu.Unlock()
+	inj, ok := s.before(w, r, ops)
+	if !ok {
+		return
+	}
+	sc := scopeOf(r)
+	s.mu.Lock()
 	var out [][3]any
-	for _, c := range req.MethodCalls {
-		var name, id string
-		json.Unmarshal(c[0], &name)
+	var results []map[string]any
+	for i, c := range req.MethodCalls {
+		var id string
 		json.Unmarshal(c[2], &id)
 		var args map[string]any
 		json.Unmarshal(c[1], &args)
-		s.Calls[name]++
-		res, err := s.method(name, args)
+		s.Calls[ops[i]]++
+		res, err := s.method(ops[i], args, sc)
 		if err != "" {
 			out = append(out, [3]any{"error", map[string]string{"type": err}, id})
+			results = append(results, nil)
 			continue
 		}
-		out = append(out, [3]any{name, res, id})
+		m, _ := res.(map[string]any)
+		results = append(results, m)
+		out = append(out, [3]any{ops[i], res, id})
 	}
-	writeJSON(w, map[string]any{"methodResponses": out, "sessionState": "s1"})
+	s.mu.Unlock()
+	if inj != nil && inj.f.Mutate != nil {
+		for i, m := range results {
+			if m != nil && (inj.f.Op == "" || inj.f.Op == ops[i]) {
+				inj.f.Mutate(ops[i], m)
+			}
+		}
+	}
+	s.after(w, r, inj, map[string]any{"methodResponses": out, "sessionState": "s1"}, nil)
 }
 
-func (s *Server) method(name string, a map[string]any) (any, string) {
+func (s *Server) method(name string, a map[string]any, sc scope) (any, string) {
 	switch name {
 	case "Mailbox/get":
 		var list []map[string]any
+		var want []string // ids asked for, nil for all
+		if ids, ok := a["ids"].([]any); ok {
+			if len(ids) > 200 { // the session's maxObjectsInGet
+				return nil, "requestTooLarge"
+			}
+			for _, id := range ids {
+				want = append(want, id.(string))
+			}
+		}
+		found := map[string]bool{}
 		for _, m := range s.mailboxes {
+			if !sc.has(s.rootOf(m.ID)) || (want != nil && !slices.Contains(want, m.ID)) {
+				continue
+			}
+			found[m.ID] = true
 			mb := map[string]any{"id": m.ID, "name": m.Name, "parentId": nil, "role": nil, "totalEmails": 0, "unreadEmails": 0}
 			if m.ParentID != "" {
 				mb["parentId"] = m.ParentID
@@ -315,13 +449,19 @@ func (s *Server) method(name string, a map[string]any) (any, string) {
 			}
 			list = append(list, mb)
 		}
-		return map[string]any{"accountId": AccountID, "state": s.state(), "list": list, "notFound": []string{}}, ""
+		notFound := []string{}
+		for _, id := range want {
+			if !found[id] {
+				notFound = append(notFound, id)
+			}
+		}
+		return map[string]any{"accountId": AccountID, "state": s.state(), "list": list, "notFound": notFound}, ""
 	case "Email/query":
 		filter, _ := a["filter"].(map[string]any)
 		mbox, _ := filter["inMailbox"].(string)
 		var ids []string
 		for _, e := range s.emails {
-			if e.Mailbox == mbox {
+			if e.Mailbox == mbox && sc.has(s.rootOf(mbox)) {
 				ids = append(ids, e.ID)
 			}
 		}
@@ -336,7 +476,7 @@ func (s *Server) method(name string, a map[string]any) (any, string) {
 		for _, raw := range a["ids"].([]any) {
 			id := raw.(string)
 			e, ok := s.emails[id]
-			if !ok {
+			if !ok || !sc.has(s.rootOf(e.Mailbox)) {
 				notFound = append(notFound, id)
 				continue
 			}
@@ -407,21 +547,21 @@ func (s *Server) method(name string, a map[string]any) (any, string) {
 		return map[string]any{"accountId": AccountID, "oldState": a["sinceState"], "newState": fmt.Sprintf("c1:%d:fp", newSeq),
 			"hasMoreChanges": hasMore, "created": created, "updated": updated, "destroyed": destroyed}, ""
 	case "Email/set":
-		return s.emailSet(a), ""
+		return s.emailSet(a, sc), ""
 	case "Email/import":
-		return s.emailImport(a), ""
+		return s.emailImport(a, sc), ""
 	case "Mailbox/set":
-		return s.mailboxSet(a), ""
+		return s.mailboxSet(a, sc), ""
 	case "Identity/get":
 		var list []map[string]any
 		for _, m := range s.mailboxes {
-			if m.ParentID == "" {
+			if m.ParentID == "" && sc.has(m.ID) {
 				list = append(list, map[string]any{"id": "ident-" + m.ID, "email": addrOf(m.Name), "name": m.Name})
 			}
 		}
 		return map[string]any{"accountId": AccountID, "state": "identities", "list": list, "notFound": []string{}}, ""
 	case "EmailSubmission/set":
-		return s.submissionSet(a), ""
+		return s.submissionSet(a, sc), ""
 	}
 	return nil, "unknownMethod"
 }
@@ -472,13 +612,17 @@ func setErr(typ, desc string) map[string]string {
 
 // emailSet implements Email/set update (keywords, mailboxIds) and destroy with
 // Mailflare's rules (see mailflare src/lib/jmap/emails.ts).
-func (s *Server) emailSet(a map[string]any) any {
+func (s *Server) emailSet(a map[string]any, sc scope) any {
 	updated, notUpdated := map[string]any{}, map[string]any{}
 	upd, _ := a["update"].(map[string]any)
 	for id, p := range upd {
 		e, ok := s.emails[id]
-		if !ok {
+		if !ok || !sc.has(s.rootOf(e.Mailbox)) {
 			notUpdated[id] = setErr("notFound", "")
+			continue
+		}
+		if s.pinned[id] {
+			notUpdated[id] = setErr("forbidden", "pinned by the test")
 			continue
 		}
 		patch := p.(map[string]any)
@@ -530,8 +674,12 @@ func (s *Server) emailSet(a map[string]any) any {
 	for _, raw := range ids {
 		id := raw.(string)
 		e, ok := s.emails[id]
-		if !ok {
+		if !ok || !sc.has(s.rootOf(e.Mailbox)) {
 			notDestroyed[id] = setErr("notFound", "")
+			continue
+		}
+		if s.pinned[id] {
+			notDestroyed[id] = setErr("forbidden", "pinned by the test")
 			continue
 		}
 		m, _ := s.mailbox(e.Mailbox)
@@ -549,7 +697,7 @@ func (s *Server) emailSet(a map[string]any) any {
 }
 
 // emailImport accepts an uploaded blob into a Drafts folder only.
-func (s *Server) emailImport(a map[string]any) any {
+func (s *Server) emailImport(a map[string]any, sc scope) any {
 	created, notCreated := map[string]any{}, map[string]any{}
 	emails, _ := a["emails"].(map[string]any)
 	for cid, v := range emails {
@@ -565,7 +713,7 @@ func (s *Server) emailImport(a map[string]any) any {
 				target, _ = s.mailbox(id)
 			}
 		}
-		if target.Role != "drafts" {
+		if target.Role != "drafts" || !sc.has(target.ParentID) {
 			notCreated[cid] = setErr("invalidProperties", "Mail can only be imported into Drafts")
 			continue
 		}
@@ -583,7 +731,7 @@ func (s *Server) emailImport(a map[string]any) any {
 // mailboxSet implements folder create/rename/destroy: folders live directly under
 // an address, names are unique per address and at most 80 chars, system mailboxes
 // are fixed, and a non-empty folder can't be destroyed.
-func (s *Server) mailboxSet(a map[string]any) any {
+func (s *Server) mailboxSet(a map[string]any, sc scope) any {
 	created, notCreated := map[string]any{}, map[string]any{}
 	creates, _ := a["create"].(map[string]any)
 	for cid, v := range creates {
@@ -591,17 +739,17 @@ func (s *Server) mailboxSet(a map[string]any) any {
 		parent, _ := spec["parentId"].(string)
 		name, _ := spec["name"].(string)
 		name = strings.TrimSpace(name)
-		if p, ok := s.mailbox(parent); !ok || p.ParentID != "" {
+		if p, ok := s.mailbox(parent); !ok || p.ParentID != "" || !sc.has(parent) {
 			notCreated[cid] = setErr("invalidProperties", "Folders live directly under a mailbox")
 			continue
 		}
-		if name == "" || len(name) > 80 {
+		if name == "" || len(utf16.Encode([]rune(name))) > 80 { // JavaScript length
 			notCreated[cid] = setErr("invalidProperties", "bad name")
 			continue
 		}
 		dup := false
 		for _, m := range s.mailboxes {
-			if m.ParentID == parent && strings.EqualFold(m.Name, name) && m.Role == "" {
+			if m.ParentID == parent && m.Name == name && m.Role == "" { // unique index (mailbox_id, name): exact case
 				dup = true
 			}
 		}
@@ -620,7 +768,7 @@ func (s *Server) mailboxSet(a map[string]any) any {
 	for id, p := range upd {
 		m, ok := s.mailbox(id)
 		switch {
-		case !ok:
+		case !ok || !sc.has(s.rootOf(id)):
 			notUpdated[id] = setErr("notFound", "")
 			continue
 		case m.Role != "" || m.ParentID == "":
@@ -629,7 +777,7 @@ func (s *Server) mailboxSet(a map[string]any) any {
 		}
 		name, _ := p.(map[string]any)["name"].(string)
 		name = strings.TrimSpace(name)
-		if name == "" || len(name) > 80 {
+		if name == "" || len(utf16.Encode([]rune(name))) > 80 { // JavaScript length
 			notUpdated[id] = setErr("invalidProperties", "bad name")
 			continue
 		}
@@ -647,7 +795,7 @@ func (s *Server) mailboxSet(a map[string]any) any {
 		id := raw.(string)
 		m, ok := s.mailbox(id)
 		switch {
-		case !ok:
+		case !ok || !sc.has(s.rootOf(id)):
 			notDestroyed[id] = setErr("notFound", "")
 			continue
 		case m.Role != "" || m.ParentID == "":
@@ -695,7 +843,7 @@ func addrList(h mail.Header, key string) []string {
 // the parsed fields (here: a text-only copy with a new Message-ID, attachments
 // lost), ignores any envelope, sends as the identity's address, removes the draft,
 // files the rebuild in Sent and delivers it to addresses hosted here.
-func (s *Server) submissionSet(a map[string]any) any {
+func (s *Server) submissionSet(a map[string]any, sc scope) any {
 	created, notCreated := map[string]any{}, map[string]any{}
 	creates, _ := a["create"].(map[string]any)
 	for cid, v := range creates {
@@ -703,11 +851,15 @@ func (s *Server) submissionSet(a map[string]any) any {
 		root := strings.TrimPrefix(fmt.Sprint(spec["identityId"]), "ident-")
 		rootBox, ok := s.mailbox(root)
 		draft, haveDraft := s.emails[fmt.Sprint(spec["emailId"])]
-		if !ok || rootBox.ParentID != "" {
+		if !ok || rootBox.ParentID != "" || !sc.has(root) {
 			notCreated[cid] = map[string]any{"type": "invalidProperties", "properties": []string{"identityId"}}
 			continue
 		}
-		if dm, _ := s.mailbox(draft.Mailbox); !haveDraft || dm.Role != "drafts" || s.rootOf(draft.Mailbox) != root {
+		if !haveDraft {
+			notCreated[cid] = setErr("invalidProperties", "Not a draft of this account")
+			continue
+		}
+		if dm, _ := s.mailbox(draft.Mailbox); dm.Role != "drafts" || s.rootOf(draft.Mailbox) != root {
 			notCreated[cid] = setErr("invalidProperties", "Not a draft of this account")
 			continue
 		}

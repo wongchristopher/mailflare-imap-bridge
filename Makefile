@@ -15,13 +15,22 @@ in_go     = $(SRC) | docker run --rm -i $(1) $(GO_CACHE) $(GO_IMAGE) sh -c 'mkdi
 ARGS ?=
 RECORD_DIR ?= recordings
 
-.PHONY: test vet fmt build up down logs health probe probe-record clients clients-real acme-test
+.PHONY: test vet fmt build up down logs health probe probe-record clients clients-real acme-test stress fuzz
 
 test:
 	$(call in_go,,go vet ./... && go test -race ./...)
 
 vet:
 	$(call in_go,,go vet ./...)
+
+# Repeated, shuffled runs of the sync and SMTP packages, to shake out flaky tests (~10 min).
+stress:
+	$(call in_go,,go test -race -shuffle=on -count=20 -timeout=50m ./internal/imapgw/... ./internal/smtpgw/...)
+
+# Fuzz each bridge-owned parser for FUZZTIME (default 1m).
+FUZZTIME ?= 1m
+fuzz:
+	$(call in_go,,for t in "FuzzPrepare ./internal/smtpgw" "FuzzSalvageState ./internal/imapgw" "FuzzWebhook ./internal/webhook" "FuzzResponseDecode ./internal/jmap" "FuzzSessionURLs ./internal/jmap"; do set -- $$t; go test -run=^$$ -fuzz="^$$1\$$" -fuzztime=$(FUZZTIME) $$2 || exit 1; done)
 
 # Lists files gofmt would change and fails if there are any (run gofmt locally to fix).
 fmt:

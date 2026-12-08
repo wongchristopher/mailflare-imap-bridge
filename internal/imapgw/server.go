@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ProtonMail/gluon"
+	"github.com/ProtonMail/gluon/events"
 	"github.com/sirupsen/logrus"
 
 	"mailflare-imap-bridge/internal/accounts"
@@ -59,12 +60,17 @@ type Server struct {
 	timer   *time.Timer
 	ctx     context.Context
 	now     func() time.Time
+
+	sessMu   sync.Mutex
+	sessions map[string]map[int]bool // gluon user id -> logged-in IMAP session ids
+	gate     *gate                   // limits for connections that have not logged in
 }
 
 type account struct {
 	userID string
 	conn   *Connector
 	cancel context.CancelFunc
+	done   chan struct{} // closed when the sync goroutine has returned
 }
 
 func NewServer(opts ServerOptions) (*Server, error) {
@@ -101,7 +107,71 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Server{opts: opts, gluon: g, registry: reg, key: key, log: opts.Log, accounts: map[string]*account{}, absent: map[string]time.Time{}, now: time.Now}, nil
+	s := &Server{opts: opts, gluon: g, registry: reg, key: key, log: opts.Log, accounts: map[string]*account{}, absent: map[string]time.Time{}, now: time.Now,
+		sessions: map[string]map[int]bool{}, gate: newGate()}
+	go s.trackSessions(g.AddWatcher(events.SessionAdded{}, events.Login{}, events.SessionRemoved{}))
+	return s, nil
+}
+
+// trackSessions keeps the list of IMAP sessions logged in to each user, so they can be
+// ended when Mailflare rejects the account's app password.
+func (s *Server) trackSessions(ch <-chan events.Event) {
+	for ev := range ch {
+		s.sessMu.Lock()
+		switch ev := ev.(type) {
+		case events.SessionAdded:
+			s.gate.sessionAdded(ev.SessionID, ev.RemoteAddr.String())
+		case events.Login:
+			s.gate.loggedIn(ev.SessionID)
+			if s.sessions[ev.UserID] == nil {
+				s.sessions[ev.UserID] = map[int]bool{}
+			}
+			s.sessions[ev.UserID][ev.SessionID] = true
+			go s.checkLogin(ev.UserID, ev.SessionID)
+		case events.SessionRemoved:
+			s.gate.sessionRemoved(ev.SessionID)
+			for _, ids := range s.sessions {
+				delete(ids, ev.SessionID)
+			}
+		}
+		s.sessMu.Unlock()
+	}
+}
+
+// checkLogin ends a session that logged in just before its password was dropped: the
+// login event can arrive after dropSessions already ran.
+func (s *Server) checkLogin(userID string, sessionID int) {
+	s.mu.Lock()
+	var conn *Connector
+	for _, a := range s.accounts {
+		if a.userID == userID {
+			conn = a.conn
+		}
+	}
+	s.mu.Unlock()
+	if conn == nil {
+		return
+	}
+	if _, err := conn.Store(); err != nil {
+		_ = s.gluon.CloseSessionByID(sessionID, "Mailflare rejected the app password; log in again")
+	}
+}
+
+// dropSessions ends every IMAP session logged in to userID, with a BYE (on
+// a 401 the sessions that used the old app password must not keep reading the cache).
+func (s *Server) dropSessions(userID, reason string) {
+	s.sessMu.Lock()
+	var ids []int
+	for id := range s.sessions[userID] {
+		ids = append(ids, id)
+	}
+	s.sessMu.Unlock()
+	for _, id := range ids {
+		_ = s.gluon.CloseSessionByID(id, reason)
+	}
+	if len(ids) > 0 {
+		s.log.Warn("ended IMAP sessions: Mailflare rejected the app password", "sessions", len(ids))
+	}
 }
 
 // storeKey returns the passphrase gluon encrypts its message store with, made once
@@ -218,6 +288,8 @@ func (s *Server) statePath(userID string) string {
 
 func (s *Server) addLocked(ctx context.Context, addr string) error {
 	conn := New(addr, Options{MailflareURL: s.opts.MailflareURL, HTTP: s.opts.HTTP, PollInterval: s.opts.PollInterval, Log: s.log})
+	var userID string // set below, before anything can call onRevoked
+	conn.onRevoked = func() { go s.dropSessions(userID, "Mailflare rejected the app password; log in again") }
 	userID, known := s.registry.UserID(addr)
 	if known {
 		isNew, err := s.gluon.LoadUser(ctx, conn, userID, s.key)
@@ -243,10 +315,12 @@ func (s *Server) addLocked(ctx context.Context, addr string) error {
 	}
 	conn.opts.StatePath = s.statePath(userID)
 	runCtx, cancel := context.WithCancel(context.Background())
-	s.accounts[addr] = &account{userID: userID, conn: conn, cancel: cancel}
+	done := make(chan struct{})
+	s.accounts[addr] = &account{userID: userID, conn: conn, cancel: cancel, done: done}
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
+		defer close(done)
 		if err := conn.Run(runCtx); err != nil {
 			s.log.Error("sync stopped", "account", addr, "err", err)
 		}
@@ -257,7 +331,14 @@ func (s *Server) addLocked(ctx context.Context, addr string) error {
 
 func (s *Server) removeLocked(ctx context.Context, addr string) error {
 	a := s.accounts[addr]
+	a.conn.close()
 	a.cancel()
+	// Let the sync stop before its files are deleted, so it can't write them back.
+	select {
+	case <-a.done:
+	case <-time.After(30 * time.Second):
+		s.log.Warn("sync of a removed account did not stop in time", "account", addr)
+	}
 	delete(s.accounts, addr)
 	s.log.Info("removing account and its local data (Mailflare is untouched)", "account", addr)
 	return s.forget(ctx, addr, a.userID, true)
@@ -308,7 +389,7 @@ func (s *Server) Connector(addr string) (*Connector, bool) {
 // or l is closed, and returns at once. Wrap l with tls.NewListener for implicit TLS
 // (993); a plain l offers STARTTLS.
 func (s *Server) Serve(ctx context.Context, l net.Listener) error {
-	err := s.gluon.Serve(ctx, l)
+	err := s.gluon.Serve(ctx, s.gate.wrap(l))
 	if errors.Is(err, net.ErrClosed) {
 		return nil
 	}

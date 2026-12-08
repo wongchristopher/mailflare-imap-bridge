@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -61,13 +62,23 @@ type Connector struct {
 	store    *mailflare.Store
 	pwHash   [sha256.Size]byte
 	failures []time.Time
+	closed   bool          // the account was removed: no more logins or sends
+	verify   chan struct{} // one password check with Mailflare at a time
 	loggedIn chan struct{} // closed-and-replaced signal for the sync engine
+	dropped  chan struct{} // closed-and-replaced when the password is dropped
 	synced   chan struct{} // closed-and-replaced after each successful sync
 	pollNow  chan struct{}
 	eng      engine
 	sent     sentTracker
-	now      func() time.Time
-	open     func(ctx context.Context, password string) (*mailflare.Store, error)
+	doubts   doubtTracker
+	// submitting counts sends in flight: Mailflare files its copy in Sent before the
+	// bridge learns its id, so the sync holds new Sent emails back meanwhile.
+	submitting atomic.Int32
+	now        func() time.Time
+	open       func(ctx context.Context, password string) (*mailflare.Store, error)
+	// onRevoked runs when Mailflare rejects the app password in use (the server ends
+	// the account's IMAP sessions). Set before the connector is used.
+	onRevoked func()
 }
 
 // New makes the connector for addr (already normalized).
@@ -81,10 +92,13 @@ func New(addr string, opts Options) *Connector {
 		log:      opts.Log.With("account", addr),
 		updates:  make(chan imap.Update, 256),
 		loggedIn: make(chan struct{}),
+		dropped:  make(chan struct{}),
 		synced:   make(chan struct{}),
 		pollNow:  make(chan struct{}, 1),
+		verify:   make(chan struct{}, 1),
 		now:      time.Now,
 	}
+	c.eng.touched, c.eng.recheck = map[string]uint64{}, map[string]bool{}
 	c.open = func(ctx context.Context, password string) (*mailflare.Store, error) {
 		jc := jmap.New(opts.MailflareURL, addr, password)
 		if opts.HTTP != nil {
@@ -114,13 +128,29 @@ func (c *Connector) LoggedIn() <-chan struct{} {
 	return c.loggedIn
 }
 
+// close is called when the account is removed: sessions that already logged in (SMTP
+// keeps the connector) can't use it any more, and no new login succeeds.
+func (c *Connector) close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = true
+	c.dropLocked()
+}
+
+// dropLocked forgets the password and wakes logins waiting for the first sync.
+func (c *Connector) dropLocked() {
+	c.store = nil
+	c.pwHash = [sha256.Size]byte{}
+	close(c.dropped)
+	c.dropped = make(chan struct{})
+}
+
 // Forget drops the app password after Mailflare rejected it (revoked, or the account
 // password changed). The next login has to verify again.
 func (c *Connector) Forget() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.store = nil
-	c.pwHash = [sha256.Size]byte{}
+	c.dropLocked()
 }
 
 // normalizePassword removes whitespace: Mailflare shows app passwords in groups of
@@ -144,31 +174,56 @@ func (c *Connector) Authorize(ctx context.Context, username string, password []b
 	pw := normalizePassword(password)
 	hash := sha256.Sum256([]byte(pw))
 
-	c.mu.Lock()
-	if c.store != nil && subtle.ConstantTimeCompare(hash[:], c.pwHash[:]) == 1 {
-		c.mu.Unlock()
-		return true
-	}
-	now := c.now()
-	recent := c.failures[:0]
-	for _, t := range c.failures {
-		if now.Sub(t) < failureWindow {
-			recent = append(recent, t)
+	// cached reports a password already verified; limited reports an address over its
+	// failure limit. Both are checked again once it's this login's turn to verify:
+	// checks run one at a time, so concurrent guesses can't all slip under the limit.
+	cached := func() (ok, limited bool) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.closed {
+			return false, true
 		}
+		if c.store != nil && subtle.ConstantTimeCompare(hash[:], c.pwHash[:]) == 1 {
+			return true, false
+		}
+		now := c.now()
+		recent := c.failures[:0]
+		for _, t := range c.failures {
+			if now.Sub(t) < failureWindow {
+				recent = append(recent, t)
+			}
+		}
+		c.failures = recent
+		return false, len(recent) >= maxFailures
 	}
-	c.failures = recent
-	if len(recent) >= maxFailures {
-		c.mu.Unlock()
-		c.log.Warn("login refused: too many failures", "window", failureWindow)
+	if ok, limited := cached(); ok || limited {
+		if limited {
+			c.log.Warn("login refused: too many failures", "window", failureWindow)
+		}
+		return ok
+	}
+	select {
+	case c.verify <- struct{}{}:
+		defer func() { <-c.verify }()
+	case <-ctx.Done():
 		return false
 	}
-	c.mu.Unlock()
+	if ok, limited := cached(); ok || limited {
+		if limited {
+			c.log.Warn("login refused: too many failures", "window", failureWindow)
+		}
+		return ok
+	}
 
 	vctx, cancel := context.WithTimeout(ctx, verifyTimeout)
 	defer cancel()
 	store, err := c.open(vctx, pw)
 
 	c.mu.Lock()
+	if err == nil && c.closed { // removed while we were checking
+		c.mu.Unlock()
+		return false
+	}
 	if err != nil {
 		defer c.mu.Unlock()
 		// Mailflare being unreachable is not the user's fault: don't count it.
@@ -187,7 +242,7 @@ func (c *Connector) Authorize(ctx context.Context, username string, password []b
 	c.eng.mu.Lock()
 	fresh := c.eng.st.EmailState == "" || c.eng.st.MailboxState == ""
 	c.eng.mu.Unlock()
-	synced := c.synced
+	synced, dropped := c.synced, c.dropped
 	close(c.loggedIn)
 	c.loggedIn = make(chan struct{})
 	c.mu.Unlock()
@@ -197,7 +252,16 @@ func (c *Connector) Authorize(ctx context.Context, username string, password []b
 		case <-synced:
 		case <-time.After(c.opts.firstSyncWait()):
 			c.log.Warn("first sync still running; letting the login through")
+		case <-dropped:
 		case <-ctx.Done():
+		}
+		// Mailflare may have rejected the password during that sync (revoked): the
+		// bridge ended the account's sessions then, before this one existed.
+		select {
+		case <-dropped:
+			c.log.Info("login refused: the password was dropped during the first sync")
+			return false
+		default:
 		}
 	}
 	return true
@@ -240,8 +304,11 @@ func (c *Connector) GetMessageLiteral(ctx context.Context, id imap.MessageID) ([
 // checkAuth forgets the password when Mailflare says it is no longer valid.
 func (c *Connector) checkAuth(err error) error {
 	if errors.Is(err, jmap.ErrUnauthorized) {
-		c.log.Warn("Mailflare rejected the app password; waiting for a new login")
+		c.log.Warn("Mailflare rejected the app password; ending its sessions and waiting for a new login")
 		c.Forget()
+		if c.onRevoked != nil {
+			c.onRevoked()
+		}
 	}
 	return err
 }
@@ -283,7 +350,7 @@ func (c *Connector) CreateMailbox(ctx context.Context, _ connector.IMAPStateWrit
 	if err != nil {
 		return imap.Mailbox{}, err
 	}
-	if len(name) != 1 || IsReserved(name[0]) || strings.Contains(name[0], Delimiter) {
+	if len(name) != 1 || IsReserved(name[0]) || strings.Contains(name[0], Delimiter) || c.nameTaken(name[0], "") {
 		return imap.Mailbox{}, connector.ErrOperationNotAllowed
 	}
 	id, err := s.CreateFolder(ctx, name[0])
@@ -297,6 +364,20 @@ func (c *Connector) CreateMailbox(ctx context.Context, _ connector.IMAPStateWrit
 	return gluonMailbox(f), nil
 }
 
+// nameTaken reports whether another folder (not except) has this name apart from case.
+// Mailflare would accept it (its names are unique only with case), but MapFolders shows
+// such a pair with a "u." prefix on one, so the client's folder would be renamed under
+// it at the next folder sync.
+func (c *Connector) nameTaken(name, except string) bool {
+	name = strings.TrimSpace(name)
+	for id, f := range c.foldersSnapshot() {
+		if id != except && len(f.Name) == 1 && strings.EqualFold(f.Name[0], name) {
+			return true
+		}
+	}
+	return false
+}
+
 // UpdateMailboxName renames a user folder. System folders are fixed.
 func (c *Connector) UpdateMailboxName(ctx context.Context, _ connector.IMAPStateWrite, id imap.MailboxID, newName []string) error {
 	s, err := c.Store()
@@ -304,7 +385,7 @@ func (c *Connector) UpdateMailboxName(ctx context.Context, _ connector.IMAPState
 		return err
 	}
 	f, ok := c.folder(string(id))
-	if !ok || f.Role != "" || len(newName) != 1 || IsReserved(newName[0]) || strings.Contains(newName[0], Delimiter) {
+	if !ok || f.Role != "" || len(newName) != 1 || IsReserved(newName[0]) || strings.Contains(newName[0], Delimiter) || c.nameTaken(newName[0], f.ID) {
 		return connector.ErrOperationNotAllowed
 	}
 	if err := s.RenameFolder(ctx, string(id), newName[0]); err != nil {
@@ -347,6 +428,7 @@ func (c *Connector) fileSentCopy(f Folder, literal []byte, date time.Time) (imap
 	k := known{F: f.ID, K: kSeen}
 	c.eng.mu.Lock()
 	c.eng.st.Messages[p.emailID] = k
+	c.touchLocked(p.emailID)
 	c.eng.mu.Unlock()
 	if date.IsZero() {
 		date = p.at
@@ -388,6 +470,7 @@ func (c *Connector) CreateMessage(ctx context.Context, _ connector.IMAPStateWrit
 	}
 	c.eng.mu.Lock()
 	c.eng.st.Messages[id] = k
+	c.touchLocked(id)
 	c.eng.mu.Unlock()
 	if date.IsZero() {
 		date = c.now()
@@ -466,6 +549,7 @@ func idStrings(ids []imap.MessageID) []string {
 // failure the app can retry.
 func (c *Connector) writeErr(what string, err error) error {
 	err = c.checkAuth(err)
+	c.PollNow() // Mailflare may have done part of it: show what it did soon
 	var me *jmap.MethodError
 	if errors.As(err, &me) {
 		c.log.Info("Mailflare refused "+what, "err", err)
@@ -481,20 +565,87 @@ var _ connector.Connector = (*Connector)(nil)
 var ErrNotReady = errors.New("imapgw: folders not synced yet")
 
 // Submit sends a prepared message as this address (SMTP DATA) and returns the ID of
-// the Sent email Mailflare filed.
-func (c *Connector) Submit(ctx context.Context, raw []byte, messageID string) (string, error) {
+// the Sent email Mailflare filed ("" if Mailflare sent it but its answer was lost).
+//
+// retryKey identifies the client's exact message and envelope. When a submission's
+// outcome is unknown (Mailflare may have sent it), the key is remembered; the mail
+// app's retry of the same message then first asks Mailflare whether the earlier
+// attempt went out, and is only submitted again if it did not.
+func (c *Connector) Submit(ctx context.Context, raw []byte, messageID, retryKey string) (string, error) {
 	s, err := c.Store()
 	if err != nil {
-		return "", err
+		// The SMTP session logged in, so its password was dropped since (Mailflare
+		// rejected it, or the account was removed): it has to log in again.
+		return "", fmt.Errorf("%w: %w", jmap.ErrUnauthorized, err)
 	}
 	drafts, ok := c.folderByRole("drafts")
 	if !ok {
 		return "", ErrNotReady
 	}
+	c.submitting.Add(1)
+	defer func() {
+		if c.submitting.Add(-1) == 0 {
+			c.eng.mu.Lock()
+			held := c.eng.deferSent
+			c.eng.deferSent = false
+			c.eng.mu.Unlock()
+			if held {
+				c.PollNow()
+			}
+		}
+	}()
+	// An earlier attempt of this message may have gone out. One retry at a time resolves
+	// that; a concurrent retry waits for it and shares its answer.
+	var fl *flight
+	wentOut := false
+	defer func() {
+		if fl != nil {
+			c.doubts.finish(retryKey, fl, wentOut)
+		}
+	}()
+	for fl == nil {
+		d, ok := c.doubts.get(retryKey, c.now())
+		if !ok {
+			break
+		}
+		f, leader := c.doubts.join(retryKey)
+		if !leader {
+			select {
+			case <-f.done:
+				if f.sent {
+					c.log.Info("a concurrent retry of this message already went out; not sending it again")
+					return "", nil
+				}
+				continue // that retry did not send it: look again
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		fl = f
+		sent, err := s.DraftSent(ctx, d.draftID, drafts.ID)
+		if err != nil {
+			c.log.Warn("still can't tell whether an earlier attempt of this message was sent; not sending it again yet", "err", err)
+			return "", c.checkAuth(&mailflare.SubmitUnknownError{DraftID: d.draftID, Err: err})
+		}
+		c.doubts.remove(retryKey)
+		if sent {
+			wentOut = true
+			c.log.Info("the client retried a message Mailflare had already sent; not sending it again", "draft", d.draftID)
+			return "", nil
+		}
+		s.RemoveDraft(ctx, d.draftID)
+	}
 	id, err := s.Submit(ctx, drafts.ID, raw)
 	if err != nil {
+		var unknown *mailflare.SubmitUnknownError
+		if errors.As(err, &unknown) && retryKey != "" {
+			c.doubts.add(retryKey, unknown.DraftID, c.now())
+		}
 		return "", c.checkAuth(err)
 	}
-	c.sent.add(&pendingSent{messageID: messageID, emailID: id, raw: raw, at: c.now()})
+	wentOut = true
+	if id != "" {
+		c.sent.add(&pendingSent{messageID: messageID, emailID: id, raw: raw, at: c.now()})
+	}
 	return id, nil
 }

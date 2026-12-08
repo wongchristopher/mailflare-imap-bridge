@@ -30,6 +30,16 @@ const (
 // every app password when the account password or 2FA changes.
 var ErrUnauthorized = errors.New("jmap: unauthorized (app password wrong or revoked)")
 
+// maxJSONResponse bounds the JSON the bridge will read from Mailflare in one response
+// (pages of 200 emails with short previews are well under 1 MiB). A variable for tests.
+var maxJSONResponse int64 = 64 << 20
+
+// ErrResponseTooLarge means Mailflare's JSON answer was bigger than the bridge will read.
+var ErrResponseTooLarge = errors.New("jmap: response too large")
+
+// ErrTooLarge means Mailflare refused an upload or request as too large (HTTP 413).
+var ErrTooLarge = errors.New("jmap: too large")
+
 // RateLimitError means Mailflare answered HTTP 429 and the client's own retries ran out.
 type RateLimitError struct {
 	RetryAfter time.Duration // what Mailflare asked for (0 if it didn't say)
@@ -110,6 +120,13 @@ func (c *Client) Session(ctx context.Context) (*Session, error) {
 	s.DownloadURL = c.absolute(s.DownloadURL)
 	s.UploadURL = c.absolute(s.UploadURL)
 	s.EventSourceURL = c.absolute(s.EventSourceURL)
+	// Every request to these URLs carries the app password, so a session that points
+	// them anywhere but Mailflare's own origin would hand the password to that server.
+	for name, u := range map[string]string{"apiUrl": s.APIURL, "downloadUrl": s.DownloadURL, "uploadUrl": s.UploadURL, "eventSourceUrl": s.EventSourceURL} {
+		if err := c.checkOrigin(u); err != nil {
+			return nil, fmt.Errorf("jmap session: %s: %w", name, err)
+		}
+	}
 	if s.APIURL == "" {
 		return nil, errors.New("jmap session: server returned no apiUrl")
 	}
@@ -346,11 +363,13 @@ func (c *Client) send(req *http.Request) (*http.Response, error) {
 	req.SetBasicAuth(c.Username, c.Password)
 	req.Header.Set("Accept", "application/json")
 	ctx := req.Context()
+	hc := *c.HTTP
+	hc.CheckRedirect = sameOrigin
 	for attempt := 0; ; attempt++ {
 		if err := c.pace(ctx); err != nil {
 			return nil, err
 		}
-		resp, err := c.HTTP.Do(req)
+		resp, err := hc.Do(req)
 		if err != nil {
 			return nil, err
 		}
@@ -381,6 +400,52 @@ func (c *Client) send(req *http.Request) (*http.Response, error) {
 	}
 }
 
+// checkOrigin returns ErrForeignURL unless u (empty is fine) has the scheme, host and
+// port of the configured Mailflare URL.
+func (c *Client) checkOrigin(u string) error {
+	if u == "" {
+		return nil
+	}
+	base, err := url.Parse(c.BaseURL)
+	if err != nil {
+		return err
+	}
+	got, err := url.Parse(u)
+	if err != nil || got.Scheme != base.Scheme || !strings.EqualFold(got.Host, base.Host) {
+		return fmt.Errorf("%w: %s", ErrForeignURL, redact(u))
+	}
+	return nil
+}
+
+// redact keeps a URL's origin and path for an error message, dropping credentials and query.
+func redact(u string) string {
+	if p, err := url.Parse(u); err == nil {
+		return p.Scheme + "://" + p.Host + p.Path
+	}
+	return "(unparseable URL)"
+}
+
+// ErrForeignURL means Mailflare's session named a URL on another origin.
+var ErrForeignURL = errors.New("jmap: session URL on another origin refused")
+
+// ErrForeignRedirect means Mailflare redirected a request elsewhere than its own origin.
+var ErrForeignRedirect = errors.New("jmap: redirect to another origin refused")
+
+// sameOrigin follows a redirect only to the same scheme, host and port. Go's client keeps
+// the Authorization header on a redirect to the same host name even on another port or
+// from https to http, which would hand the app password to another service or send it
+// in the clear. Mailflare only redirects within itself (/.well-known/jmap -> /jmap/session).
+func sameOrigin(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("jmap: too many redirects")
+	}
+	from := via[0].URL
+	if req.URL.Scheme != from.Scheme || req.URL.Host != from.Host {
+		return fmt.Errorf("%w: %s", ErrForeignRedirect, req.URL.Redacted())
+	}
+	return nil
+}
+
 func (c *Client) doJSON(req *http.Request, v any) error { return c.doJSONBody(req, nil, v) }
 
 func (c *Client) doJSONBody(req *http.Request, reqBody []byte, v any) error {
@@ -393,11 +458,21 @@ func (c *Client) doJSONBody(req *http.Request, reqBody []byte, v any) error {
 		if err := statusError(resp); err != nil {
 			return err
 		}
-		return json.NewDecoder(resp.Body).Decode(v)
+		lr := &io.LimitedReader{R: resp.Body, N: maxJSONResponse + 1}
+		if err := json.NewDecoder(lr).Decode(v); err != nil {
+			if lr.N <= 0 {
+				return ErrResponseTooLarge
+			}
+			return err
+		}
+		return nil
 	}
-	b, err := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxJSONResponse+1))
 	if err != nil {
 		return err
+	}
+	if int64(len(b)) > maxJSONResponse {
+		return ErrResponseTooLarge
 	}
 	c.Trace(req.Method, req.URL.String(), resp.StatusCode, reqBody, b)
 	resp.Body = io.NopCloser(bytes.NewReader(b))
@@ -414,6 +489,9 @@ func statusError(resp *http.Response) error {
 	case resp.StatusCode == http.StatusTooManyRequests:
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return &RateLimitError{RetryAfter: retryAfter(resp), Body: string(bytes.TrimSpace(snippet))}
+	case resp.StatusCode == http.StatusRequestEntityTooLarge:
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("%w: HTTP 413: %s", ErrTooLarge, bytes.TrimSpace(snippet))
 	case resp.StatusCode >= 300:
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, bytes.TrimSpace(snippet))

@@ -59,6 +59,15 @@ mkdir -p $W/mail/Receipts/cur $W/mail/Receipts/new $W/mail/Receipts/tmp
 cd /; mbsync -c $W/mbsyncrc -a && echo "OK second sync accepted"
 echo "-- INBOX after: $(ls $W/mail/INBOX/cur $W/mail/INBOX/new | grep -vc "^\$\|:$")"
 
+echo "== mbsync over STARTTLS (:1143), and no password in the clear there"
+mkdir -p $W/mail2
+sed -e "s/Port 1993/Port 1143/" -e "s/TLSType IMAPS/TLSType STARTTLS/" -e "s#$W/mail/#$W/mail2/#g" $W/mbsyncrc > $W/mbsyncrc2
+mbsync -c $W/mbsyncrc2 -a && grep -rl "Seeded message 3" $W/mail2/INBOX >/dev/null && echo "OK mbsync over STARTTLS"
+perl -MIO::Socket::INET -e '
+  my $s = IO::Socket::INET->new("localhost:1143") or die; my $g = <$s>;
+  print $s "a1 LOGIN alex\@example.test app-password\r\n"; my $r = <$s>;
+  print(($g =~ /LOGINDISABLED/ && $r =~ /^a1 NO/) ? "OK plaintext LOGIN refused: $r" : "FAIL plaintext LOGIN: $g $r"); exit($r =~ /^a1 NO/ ? 0 : 1)'
+
 echo "== swaks: send over STARTTLS :1587 with AUTH PLAIN, attachment, Bcc"
 printf 'attachment-bytes-1234' > $W/att.txt
 swaks --server localhost:1587 --tls --auth PLAIN --auth-user $ADDR --auth-password app-password \

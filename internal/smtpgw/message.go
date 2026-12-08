@@ -53,7 +53,10 @@ func Prepare(raw []byte, account string, rcpts []string, now time.Time) (out []b
 	}
 	extra := false
 	for _, r := range rcpts {
-		r = strings.ToLower(r)
+		if !ValidRecipient(r) {
+			return nil, "", smtpErr(501, smtp.EnhancedCode{5, 1, 3}, "Bad recipient address syntax: "+r)
+		}
+		r = strings.ToLower(strings.TrimSpace(r))
 		if !shown[r] {
 			shown[r] = true
 			bcc = append(bcc, r)
@@ -101,26 +104,36 @@ func crlf(b []byte) []byte {
 }
 
 // splitHeader splits a CRLF message into its header fields (each with its folded
-// continuation lines and trailing CRLF) and the body after the blank line.
+// continuation lines and trailing CRLF) and the body after the blank line. A last line
+// without CRLF (a message that is all header) gets one.
 func splitHeader(raw []byte) (fields [][]byte, body []byte) {
 	rest := raw
 	for len(rest) > 0 {
-		end := bytes.Index(rest, []byte("\r\n"))
-		if end < 0 {
-			end = len(rest) - 2
-		}
-		line := rest[:end+2]
-		if end == 0 { // blank line: end of the header
+		var line []byte
+		if end := bytes.Index(rest, []byte("\r\n")); end == 0 { // blank line: end of the header
 			return fields, rest[2:]
+		} else if end < 0 {
+			line, rest = append(slices.Clone(rest), '\r', '\n'), nil
+		} else {
+			line, rest = slices.Clone(rest[:end+2]), rest[end+2:]
 		}
 		if (line[0] == ' ' || line[0] == '\t') && len(fields) > 0 {
 			fields[len(fields)-1] = append(fields[len(fields)-1], line...)
 		} else {
-			fields = append(fields, slices.Clone(line))
+			fields = append(fields, line)
 		}
-		rest = rest[end+2:]
 	}
 	return fields, nil
+}
+
+// ValidRecipient reports whether an envelope recipient is an address Mailflare can be
+// given in a Bcc header.
+func ValidRecipient(r string) bool {
+	// ParseAddress accepts exactly one address, so a list ("a@x, b@y") fails; separators
+	// inside a quoted local part ("last,first"@x) are part of that one address. A display
+	// name or comment is not an envelope address.
+	a, err := mail.ParseAddress(strings.TrimSpace(r))
+	return err == nil && a.Name == "" && strings.Contains(a.Address, "@") && !strings.ContainsAny(r, "\r\n")
 }
 
 func headerName(field []byte) string {
