@@ -118,7 +118,11 @@ func run(ctx context.Context, cfg config.Config) error {
 	}()
 	go func() {
 		for err := range srv.Errors() {
-			slog.Error("imap", "err", err)
+			if connectionNoise(err) {
+				slog.Info("imap connection failed", "err", err) // scanners and old clients on the public port
+			} else {
+				slog.Error("imap", "err", err)
+			}
 		}
 	}()
 
@@ -161,6 +165,8 @@ func run(ctx context.Context, cfg config.Config) error {
 		var ln net.Listener = netlimit.New(l, connPerIP, connPerWindow, slog.Default())
 		if implicitTLS {
 			ln = tls.NewListener(ln, tlsCfg)
+		} else {
+			ln = imapgw.RequireSTARTTLS(ln, tlsCfg) // no LOGIN before STARTTLS (gluon would accept it)
 		}
 		go func() { <-ctx.Done(); ln.Close() }()
 		return srv.Serve(ctx, ln) // returns at once; gluon accepts in the background
@@ -185,6 +191,7 @@ func run(ctx context.Context, cfg config.Config) error {
 			return c, true
 		},
 	})
+	var smtpListeners []net.Listener
 	serveSMTP := func(addr string, implicitTLS bool) error {
 		if addr == "" || addr == "off" {
 			return nil
@@ -193,6 +200,7 @@ func run(ctx context.Context, cfg config.Config) error {
 		if err != nil {
 			return err
 		}
+		smtpListeners = append(smtpListeners, l)
 		var ln net.Listener = netlimit.New(l, connPerIP, connPerWindow, slog.Default())
 		if implicitTLS {
 			ln = tls.NewListener(ln, tlsCfg)
@@ -210,7 +218,19 @@ func run(ctx context.Context, cfg config.Config) error {
 	if err := serveSMTP(cfg.SMTPAddr, false); err != nil {
 		return err
 	}
-	defer sm.Close()
+	defer func() {
+		// Stop taking mail, let messages being handed to Mailflare get their answer, then
+		// drop the connections (docker stop gives 10 s before it kills the process).
+		for _, l := range smtpListeners {
+			l.Close()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := sm.Drain(ctx); err != nil {
+			slog.Warn("SMTP: messages still being sent at shutdown", "err", err)
+		}
+		sm.Close()
+	}()
 
 	h := &health{cfg: cfg, srv: srv, client: &http.Client{Timeout: 5 * time.Second}}
 	mux := http.NewServeMux()
@@ -313,4 +333,21 @@ func hostname() string {
 		return h
 	}
 	return "localhost"
+}
+
+// connectionNoise reports whether an error from the IMAP listener is a client that
+// failed to connect (TLS handshake refused, connection reset or timed out), which any
+// public port sees constantly, as opposed to a fault in the bridge.
+func connectionNoise(err error) bool {
+	var ne net.Error
+	if errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) || (errors.As(err, &ne) && ne.Timeout()) {
+		return true
+	}
+	msg := err.Error()
+	for _, s := range []string{"tls:", "remote error: tls", "no certificate available", "connection reset by peer", "connection timed out"} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
 }

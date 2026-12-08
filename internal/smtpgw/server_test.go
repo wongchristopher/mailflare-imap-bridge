@@ -34,7 +34,7 @@ func (a *stubAccount) Address() string { return a.addr }
 func (a *stubAccount) Authorize(_ context.Context, user string, pw []byte) bool {
 	return strings.EqualFold(user, a.addr) && string(pw) == a.pass
 }
-func (a *stubAccount) Submit(_ context.Context, raw []byte, id string) (string, error) {
+func (a *stubAccount) Submit(_ context.Context, raw []byte, id, _ string) (string, error) {
 	a.got, a.gotID = raw, id
 	return "sent1", a.submitErr
 }
@@ -173,5 +173,76 @@ func TestSizeLimit(t *testing.T) {
 	}
 	if acct.got != nil {
 		t.Fatal("oversize message reached Submit")
+	}
+}
+
+// blockingAccount's Submit waits until released.
+type blockingAccount struct {
+	stubAccount
+	entered, release chan struct{}
+}
+
+func (a *blockingAccount) Submit(ctx context.Context, raw []byte, id, key string) (string, error) {
+	close(a.entered)
+	<-a.release
+	return a.stubAccount.Submit(ctx, raw, id, key)
+}
+
+// Shutting down while a message is being submitted: the client still gets its answer,
+// and new messages are turned away with a temporary error.
+func TestDrainWaitsForSubmission(t *testing.T) {
+	acct := &blockingAccount{stubAccount: stubAccount{addr: "alex@example.com", pass: "secret"}, entered: make(chan struct{}), release: make(chan struct{})}
+	cfg := selfSigned(t)
+	srv := New(Options{Domain: "bridge.test", TLS: cfg, Directory: func(a string) (Account, bool) { return acct, a == acct.addr }})
+	l, err := tls.Listen("tcp", "127.0.0.1:0", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.Serve(l)
+	defer srv.Close()
+	dial := func() *smtp.Client {
+		c, err := smtp.DialTLS(l.Addr().String(), &tls.Config{InsecureSkipVerify: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Auth(sasl.NewPlainClient("", "alex@example.com", "secret")); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	msg := "From: alex@example.com\r\nTo: pat@example.org\r\nSubject: hi\r\n\r\nx\r\n"
+	first, second := dial(), dial()
+	sent := make(chan error, 1)
+	go func() {
+		sent <- first.SendMail("alex@example.com", []string{"pat@example.org"}, strings.NewReader(msg))
+	}()
+	<-acct.entered
+	drained := make(chan error, 1)
+	go func() { drained <- srv.Drain(context.Background()) }()
+	// Draining: a new message gets 421 (wait until the drain flag is visible).
+	deadline := time.Now().Add(5 * time.Second)
+	var err2 error
+	for {
+		err2 = second.SendMail("alex@example.com", []string{"pat@example.org"}, strings.NewReader(msg))
+		if codeOf(err2) == 421 || time.Now().After(deadline) {
+			break
+		}
+		second.Close()
+		second = dial()
+	}
+	if codeOf(err2) != 421 {
+		t.Fatalf("message during shutdown: %v, want 421", err2)
+	}
+	select {
+	case <-drained:
+		t.Fatal("drain finished while a submission was running")
+	default:
+	}
+	close(acct.release)
+	if err := <-sent; err != nil {
+		t.Fatalf("in-flight message: %v", err)
+	}
+	if err := <-drained; err != nil {
+		t.Fatal(err)
 	}
 }

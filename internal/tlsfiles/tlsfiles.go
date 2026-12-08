@@ -20,7 +20,7 @@ type Loader struct {
 }
 
 // New loads the pair once (so a bad path fails at startup) and re-checks the files'
-// modification time at most every interval.
+// modification times at most every interval.
 func New(certFile, keyFile string, every time.Duration) (*Loader, error) {
 	l := &Loader{certFile: certFile, keyFile: keyFile, every: every}
 	if err := l.load(); err != nil {
@@ -54,7 +54,9 @@ func (l *Loader) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) 
 	defer l.mu.Unlock()
 	if time.Since(l.checked) >= l.every {
 		l.checked = time.Now()
-		if l.modTime().After(l.stamp) {
+		// Any change of time, not only a newer one: a renewal copied in with its
+		// original times kept (cp -p, rsync -t) can be older than the pair in use.
+		if !l.modTime().Equal(l.stamp) {
 			_ = l.load()
 		}
 	}
