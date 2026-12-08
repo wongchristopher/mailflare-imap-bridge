@@ -248,3 +248,42 @@ func TestFoldersStillThere(t *testing.T) {
 		t.Fatalf("left out: %v", err)
 	}
 }
+
+// More folders than Mailflare allows in one Mailbox/get (200) are checked in batches:
+// asking for them all at once fails every poll and the account never converges.
+func TestFoldersStillThereBatches(t *testing.T) {
+	f := mailflaretest.New("pw", "Alex <alex@example.com>")
+	defer f.Close()
+	var ids []string
+	for i := range 450 {
+		id := fmt.Sprintf("1-f%d", i)
+		f.AddFolder(id, fmt.Sprintf("F%d", i), "1")
+		ids = append(ids, id)
+	}
+	f.DeleteFolder("1-f300")
+	s, _ := open(t, f, "alex@example.com", "pw")
+	there, err := s.FoldersStillThere(context.Background(), ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(there) != 449 || slices.Contains(there, "1-f300") {
+		t.Fatalf("%d folders still there (want 449, without 1-f300)", len(there))
+	}
+}
+
+// If the check after a failed submission is refused with a 401, the error says both: the
+// outcome is unknown, and the password is gone (so SMTP answers 454 and the account's
+// sessions end, instead of a retryable 451).
+func TestSubmitUnknownKeepsUnauthorized(t *testing.T) {
+	f := mailflaretest.New("pw", "Alex <alex@example.com>")
+	defer f.Close()
+	s, _ := open(t, f, "alex@example.com", "pw")
+	raw := []byte("From: alex@example.com\r\nTo: far@example.org\r\nSubject: x\r\nMessage-ID: <x@c>\r\n\r\nhi\r\n")
+	f.Inject(mailflaretest.Fault{Op: "EmailSubmission/set", Phase: mailflaretest.AfterCommit, Drop: true})
+	f.Inject(mailflaretest.Fault{Op: "Email/get", Status: 401})
+	_, err := s.Submit(context.Background(), "1-drafts", raw)
+	var unknown *mailflare.SubmitUnknownError
+	if !errors.As(err, &unknown) || !errors.Is(err, jmap.ErrUnauthorized) {
+		t.Fatalf("want an unknown outcome that is also unauthorized, got %v", err)
+	}
+}

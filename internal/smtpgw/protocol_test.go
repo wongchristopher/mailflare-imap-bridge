@@ -254,3 +254,20 @@ func TestBadRecipientRefused(t *testing.T) {
 		t.Fatal("submitted")
 	}
 }
+
+// A quoted local part may contain separators: it is one address, and is accepted. Lists,
+// display names and comments are not envelope addresses.
+func TestQuotedRecipient(t *testing.T) {
+	for r, ok := range map[string]bool{
+		`"last,first"@example.org`: true,
+		`"semi;colon"@example.org`: true,
+		`a@example.org`:            true,
+		`a@b.c,d@e.f`:              false,
+		`Pat <pat@example.org>`:    false,
+		`pat@example.org (Pat)`:    false,
+	} {
+		if got := ValidRecipient(r); got != ok {
+			t.Errorf("ValidRecipient(%q) = %v, want %v", r, got, ok)
+		}
+	}
+}

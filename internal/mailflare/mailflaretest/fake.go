@@ -427,6 +427,9 @@ func (s *Server) method(name string, a map[string]any, sc scope) (any, string) {
 		var list []map[string]any
 		var want []string // ids asked for, nil for all
 		if ids, ok := a["ids"].([]any); ok {
+			if len(ids) > 200 { // the session's maxObjectsInGet
+				return nil, "requestTooLarge"
+			}
 			for _, id := range ids {
 				want = append(want, id.(string))
 			}

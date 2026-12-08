@@ -129,8 +129,11 @@ func splitHeader(raw []byte) (fields [][]byte, body []byte) {
 // ValidRecipient reports whether an envelope recipient is an address Mailflare can be
 // given in a Bcc header.
 func ValidRecipient(r string) bool {
+	// ParseAddress accepts exactly one address, so a list ("a@x, b@y") fails; separators
+	// inside a quoted local part ("last,first"@x) are part of that one address. A display
+	// name or comment is not an envelope address.
 	a, err := mail.ParseAddress(strings.TrimSpace(r))
-	return err == nil && strings.Contains(a.Address, "@") && !strings.ContainsAny(r, ",;<>\r\n")
+	return err == nil && a.Name == "" && strings.Contains(a.Address, "@") && !strings.ContainsAny(r, "\r\n")
 }
 
 func headerName(field []byte) string {
