@@ -154,3 +154,32 @@ func FuzzSessionURLs(f *testing.F) {
 		_ = c.absolute(dl)
 	})
 }
+
+// A JSON answer is read up to a limit, not as far as the server cares to send.
+func TestResponseSizeCapped(t *testing.T) {
+	old := maxJSONResponse
+	maxJSONResponse = 4096
+	t.Cleanup(func() { maxJSONResponse = old })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/jmap" {
+			io.WriteString(w, `{"apiUrl":"/api","accounts":{"a":{}},"primaryAccounts":{}}`)
+			return
+		}
+		io.WriteString(w, `{"methodResponses":[["Mailbox/get",{"list":[],"pad":"`)
+		for range 1 << 12 {
+			io.WriteString(w, strings.Repeat("x", 1024))
+		}
+		io.WriteString(w, `"},"m"]],"sessionState":"s"}`)
+	}))
+	defer srv.Close()
+	for _, trace := range []bool{false, true} {
+		c := New(srv.URL, "u", "p")
+		if trace {
+			c.Trace = func(string, string, int, []byte, []byte) {}
+		}
+		call, _ := NewCall("Mailbox/get", "m", map[string]any{})
+		if _, err := c.Call(context.Background(), []string{CapCore}, call); !errors.Is(err, ErrResponseTooLarge) {
+			t.Errorf("trace=%v: %v", trace, err)
+		}
+	}
+}

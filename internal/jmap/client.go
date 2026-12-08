@@ -30,6 +30,13 @@ const (
 // every app password when the account password or 2FA changes.
 var ErrUnauthorized = errors.New("jmap: unauthorized (app password wrong or revoked)")
 
+// maxJSONResponse bounds the JSON the bridge will read from Mailflare in one response
+// (pages of 200 emails with short previews are well under 1 MiB). A variable for tests.
+var maxJSONResponse int64 = 64 << 20
+
+// ErrResponseTooLarge means Mailflare's JSON answer was bigger than the bridge will read.
+var ErrResponseTooLarge = errors.New("jmap: response too large")
+
 // ErrTooLarge means Mailflare refused an upload or request as too large (HTTP 413).
 var ErrTooLarge = errors.New("jmap: too large")
 
@@ -451,11 +458,21 @@ func (c *Client) doJSONBody(req *http.Request, reqBody []byte, v any) error {
 		if err := statusError(resp); err != nil {
 			return err
 		}
-		return json.NewDecoder(resp.Body).Decode(v)
+		lr := &io.LimitedReader{R: resp.Body, N: maxJSONResponse + 1}
+		if err := json.NewDecoder(lr).Decode(v); err != nil {
+			if lr.N <= 0 {
+				return ErrResponseTooLarge
+			}
+			return err
+		}
+		return nil
 	}
-	b, err := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxJSONResponse+1))
 	if err != nil {
 		return err
+	}
+	if int64(len(b)) > maxJSONResponse {
+		return ErrResponseTooLarge
 	}
 	c.Trace(req.Method, req.URL.String(), resp.StatusCode, reqBody, b)
 	resp.Body = io.NopCloser(bytes.NewReader(b))
