@@ -63,6 +63,7 @@ type Server struct {
 
 	sessMu   sync.Mutex
 	sessions map[string]map[int]bool // gluon user id -> logged-in IMAP session ids
+	gate     *gate                   // limits for connections that have not logged in
 }
 
 type account struct {
@@ -107,8 +108,8 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{opts: opts, gluon: g, registry: reg, key: key, log: opts.Log, accounts: map[string]*account{}, absent: map[string]time.Time{}, now: time.Now,
-		sessions: map[string]map[int]bool{}}
-	go s.trackSessions(g.AddWatcher(events.Login{}, events.SessionRemoved{}))
+		sessions: map[string]map[int]bool{}, gate: newGate()}
+	go s.trackSessions(g.AddWatcher(events.SessionAdded{}, events.Login{}, events.SessionRemoved{}))
 	return s, nil
 }
 
@@ -118,13 +119,17 @@ func (s *Server) trackSessions(ch <-chan events.Event) {
 	for ev := range ch {
 		s.sessMu.Lock()
 		switch ev := ev.(type) {
+		case events.SessionAdded:
+			s.gate.sessionAdded(ev.SessionID, ev.RemoteAddr.String())
 		case events.Login:
+			s.gate.loggedIn(ev.SessionID)
 			if s.sessions[ev.UserID] == nil {
 				s.sessions[ev.UserID] = map[int]bool{}
 			}
 			s.sessions[ev.UserID][ev.SessionID] = true
 			go s.checkLogin(ev.UserID, ev.SessionID)
 		case events.SessionRemoved:
+			s.gate.sessionRemoved(ev.SessionID)
 			for _, ids := range s.sessions {
 				delete(ids, ev.SessionID)
 			}
@@ -384,7 +389,7 @@ func (s *Server) Connector(addr string) (*Connector, bool) {
 // or l is closed, and returns at once. Wrap l with tls.NewListener for implicit TLS
 // (993); a plain l offers STARTTLS.
 func (s *Server) Serve(ctx context.Context, l net.Listener) error {
-	err := s.gluon.Serve(ctx, l)
+	err := s.gluon.Serve(ctx, s.gate.wrap(l))
 	if errors.Is(err, net.ErrClosed) {
 		return nil
 	}

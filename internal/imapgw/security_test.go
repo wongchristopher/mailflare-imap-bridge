@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -249,5 +250,108 @@ func TestPartialRecipientRefused(t *testing.T) {
 	cl := b.imap("alex@example.com", "pw")
 	if v := view(t, cl, "Drafts", false); len(v.uids) != 0 {
 		t.Fatal("draft visible over IMAP")
+	}
+}
+
+// gluon allocates a literal's whole announced size (up to 70 MiB) before reading it, so
+// before login a client may not announce a large one: the connection is closed before
+// gluon sees it. Without this a few anonymous connections could exhaust the container.
+func TestPreAuthLiteralRefused(t *testing.T) {
+	b, _ := submitEnv(t)
+	for _, line := range []string{
+		"a LOGIN alex@example.com {69000000}\r\n",
+		"a LOGIN {69000000+}\r\n",
+		"a LOGIN {99999999999999}\r\n",
+		"a LOGIN alex@example.com {9000}\r\n", // just over the limit
+	} {
+		conn, err := net.Dial("tcp", b.imapAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.SetDeadline(time.Now().Add(10 * time.Second))
+		bufio.NewReader(conn).ReadString('\n') // greeting
+		io.WriteString(conn, line)
+		reply, _ := io.ReadAll(conn) // read until the server hangs up
+		if strings.Contains(string(reply), "+") {
+			t.Errorf("%q: the server asked for the literal: %q", line, reply)
+		}
+		conn.Close()
+	}
+	// Garbage in bulk before login is cut off too.
+	conn, _ := net.Dial("tcp", b.imapAddr)
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	for range 100 {
+		if _, err := conn.Write(bytes.Repeat([]byte("x"), 4096)); err != nil {
+			return // closed on us: the limit worked
+		}
+	}
+	if _, err := io.Copy(io.Discard, conn); err != nil && !os.IsTimeout(err) {
+		return
+	}
+	t.Fatal("400 KB of pre-login data was accepted")
+}
+
+// The limits don't touch real clients: a password in a small literal logs in, and once
+// logged in a message far over the pre-login limits can be appended at once.
+func TestPreAuthLimitsLiftedAtLogin(t *testing.T) {
+	b, _ := submitEnv(t)
+	conn, err := net.Dial("tcp", b.imapAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(20 * time.Second))
+	r := bufio.NewReader(conn)
+	r.ReadString('\n')
+	io.WriteString(conn, "a LOGIN alex@example.com {2}\r\n")
+	if l, _ := r.ReadString('\n'); !strings.HasPrefix(l, "+") {
+		t.Fatalf("no continuation for a small literal: %q", l)
+	}
+	io.WriteString(conn, "pw\r\n")
+	if l, _ := r.ReadString('\n'); !strings.Contains(l, "a OK") {
+		t.Fatalf("login: %q", l)
+	}
+	// 300 KB message appended straight after the login reply.
+	big := append([]byte("From: a@example.org\r\nTo: alex@example.com\r\nSubject: big\r\nMessage-ID: <big@x>\r\n\r\n"), bytes.Repeat([]byte("0123456789abcdef"), 20000)...)
+	fmt.Fprintf(conn, "b APPEND Drafts {%d}\r\n", len(big))
+	if l, _ := r.ReadString('\n'); !strings.HasPrefix(l, "+") {
+		t.Fatalf("no continuation after login: %q", l)
+	}
+	conn.Write(append(big, '\r', '\n'))
+	for {
+		l, err := r.ReadString('\n')
+		if err != nil {
+			t.Fatalf("append: %v", err)
+		}
+		if strings.HasPrefix(l, "b ") {
+			if !strings.HasPrefix(l, "b OK") {
+				t.Fatalf("append: %q", l)
+			}
+			break
+		}
+	}
+}
+
+// A connection that never logs in is dropped after preAuthTimeout; one that did is not.
+func TestPreAuthTimeout(t *testing.T) {
+	old := preAuthTimeout
+	preAuthTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { preAuthTimeout = old })
+	b, _ := submitEnv(t)
+	idle, err := net.Dial("tcp", b.imapAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idle.Close()
+	loggedIn := b.imap("alex@example.com", "pw")
+	idle.SetReadDeadline(time.Now().Add(5 * time.Second))
+	io.Copy(io.Discard, idle)
+	if _, err := idle.Read(make([]byte, 1)); err == nil {
+		t.Fatal("an unauthenticated connection stayed open")
+	}
+	time.Sleep(400 * time.Millisecond)
+	if err := loggedIn.Noop().Wait(); err != nil {
+		t.Fatalf("a logged-in connection was dropped: %v", err)
 	}
 }
