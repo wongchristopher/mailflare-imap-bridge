@@ -261,3 +261,34 @@ func TestSubmit(t *testing.T) {
 		t.Fatalf("outage: %v", err)
 	}
 }
+
+// Download reads at most MaxDownload bytes: a larger message is an error, not a buffer
+// as big as the server cares to send.
+func TestDownloadCapped(t *testing.T) {
+	old := mailflare.MaxDownload
+	mailflare.MaxDownload = 1024
+	t.Cleanup(func() { mailflare.MaxDownload = old })
+	f := mailflaretest.New("pw", "Alex <alex@example.com>")
+	defer f.Close()
+	small := f.Deliver("1-inbox", []byte("Subject: small\r\n\r\nhi\r\n"))
+	exact := f.Deliver("1-inbox", append([]byte("Subject: exact\r\n\r\n"), bytes.Repeat([]byte("x"), 1024-len("Subject: exact\r\n\r\n"))...))
+	big := f.Deliver("1-inbox", append([]byte("Subject: big\r\n\r\n"), bytes.Repeat([]byte("x"), 1<<20)...))
+	s, err := open(t, f, "alex@example.com", "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	emails, _, err := s.GetEmails(context.Background(), []string{small, exact, big})
+	if err != nil || len(emails) != 3 {
+		t.Fatalf("%d emails, %v", len(emails), err)
+	}
+	blob := map[string]string{}
+	for _, e := range emails {
+		blob[e.ID] = e.BlobID
+	}
+	for id, wantErr := range map[string]bool{small: false, exact: false, big: true} {
+		raw, err := s.Download(context.Background(), blob[id])
+		if wantErr != errors.Is(err, mailflare.ErrMessageTooLarge) || (wantErr && raw != nil) || (!wantErr && (err != nil || len(raw) == 0)) {
+			t.Errorf("%s: %d bytes, %v (want error: %v)", id, len(raw), err, wantErr)
+		}
+	}
+}

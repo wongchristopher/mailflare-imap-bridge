@@ -693,6 +693,15 @@ func (c *Connector) createMessages(ctx context.Context, s *mailflare.Store, emai
 		wg.Wait()
 		batch, raws = batch[:n], raws[:n]
 		start += n
+		// A message over the download cap is skipped (and logged), not retried for ever:
+		// the rest of the folder must still sync.
+		tooBig := make([]bool, n)
+		for i := range n {
+			if errors.Is(errs[i], mailflare.ErrMessageTooLarge) {
+				c.log.Error("message is too large for the bridge; not shown", "email", batch[i].ID, "err", errs[i])
+				tooBig[i], errs[i] = true, nil
+			}
+		}
 		if err := errors.Join(errs[:n]...); err != nil {
 			return err
 		}
@@ -702,6 +711,9 @@ func (c *Connector) createMessages(ctx context.Context, s *mailflare.Store, emai
 		var created []*imap.MessageCreated
 		var record []jmap.Email
 		for i, e := range batch {
+			if tooBig[i] {
+				continue
+			}
 			k, _ := c.knownOf(e, folders)
 			parsed, err := imap.NewParsedMessage(raws[i])
 			if err != nil {

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"mailflare-imap-bridge/internal/mailflare"
 	"mailflare-imap-bridge/internal/mailflare/mailflaretest"
 )
 
@@ -89,5 +90,34 @@ func TestFirstSyncMemoryBounded(t *testing.T) {
 	// The fake copies each download too; the bound leaves room for that.
 	if growth > 100 {
 		t.Fatalf("the first sync grew the heap by %d MB for %d messages of %d MB", growth, n, size>>20)
+	}
+}
+
+// A message over the download cap is not held in memory and not shown, and it doesn't
+// stop the rest of the mailbox from syncing, then or later.
+func TestOversizedMessageSkipped(t *testing.T) {
+	old := mailflare.MaxDownload
+	mailflare.MaxDownload = 4096
+	t.Cleanup(func() { mailflare.MaxDownload = old })
+	fastBackoff(t)
+	f := mailflaretest.New("pw", "Alex <alex@example.com>")
+	t.Cleanup(f.Close)
+	f.Deliver("1-inbox", msg(0, "alex@example.com"))
+	f.Deliver("1-inbox", bigMessage(1, 100_000))
+	f.Deliver("1-inbox", msg(2, "alex@example.com"))
+	b := startBridge(t, f, t.TempDir(), "alex@example.com")
+	b.login("alex@example.com", "pw")
+	cl := b.imap("alex@example.com", "pw")
+	v := view(t, cl, "INBOX", false)
+	if len(v.uids) != 2 {
+		t.Fatalf("INBOX has %d messages, want the 2 small ones", len(v.uids))
+	}
+	if _, ok := v.byMsgID["<big1@example.org>"]; ok {
+		t.Fatal("the oversized message is shown")
+	}
+	f.Deliver("1-inbox", msg(3, "alex@example.com"))
+	b.poll("alex@example.com")
+	if v := view(t, cl, "INBOX", false); len(v.uids) != 3 {
+		t.Fatalf("after a later delivery INBOX has %d messages, want 3", len(v.uids))
 	}
 }
