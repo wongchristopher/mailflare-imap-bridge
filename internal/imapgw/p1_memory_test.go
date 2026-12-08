@@ -3,8 +3,11 @@ package imapgw
 import (
 	"bytes"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -105,10 +108,18 @@ func TestOversizedMessageSkipped(t *testing.T) {
 	f.Deliver("1-inbox", msg(0, "alex@example.com"))
 	f.Deliver("1-inbox", bigMessage(1, 100_000))
 	f.Deliver("1-inbox", msg(2, "alex@example.com"))
-	b := startBridge(t, f, t.TempDir(), "alex@example.com")
+	dir := t.TempDir()
+	b := startBridge(t, f, dir, "alex@example.com")
 	b.login("alex@example.com", "pw")
 	cl := b.imap("alex@example.com", "pw")
 	v := view(t, cl, "INBOX", false)
+	// Downloads are spooled to disk while they arrive; nothing is left there afterwards.
+	filepath.WalkDir(dir, func(p string, d os.DirEntry, _ error) error {
+		if strings.Contains(p, ".spool") {
+			t.Errorf("spool left behind: %s", p)
+		}
+		return nil
+	})
 	if len(v.uids) != 2 {
 		t.Fatalf("INBOX has %d messages, want the 2 small ones", len(v.uids))
 	}
@@ -119,5 +130,35 @@ func TestOversizedMessageSkipped(t *testing.T) {
 	b.poll("alex@example.com")
 	if v := view(t, cl, "INBOX", false); len(v.uids) != 3 {
 		t.Fatalf("after a later delivery INBOX has %d messages, want 3", len(v.uids))
+	}
+}
+
+// The largest message Mailflare accepts (25 MB of attachments is about 34 MB of base64)
+// must sync in the container's memory, whole: it is not skipped, and it doesn't push the
+// heap past what GOMEMLIMIT (150 MiB) leaves room for.
+func TestLargestMailflareMessage(t *testing.T) {
+	if testing.Short() {
+		t.Skip("moves a 35 MB message through the sync")
+	}
+	f := mailflaretest.New("pw", "Alex <alex@example.com>")
+	t.Cleanup(f.Close)
+	f.Deliver("1-inbox", bigMessage(1, 35<<20))
+	b := startBridge(t, f, t.TempDir(), "alex@example.com")
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	base := ms.HeapAlloc
+	old := debug.SetMemoryLimit(int64(base) + 100<<20)
+	t.Cleanup(func() { debug.SetMemoryLimit(old) })
+	stop := heapPeak()
+	b.login("alex@example.com", "pw")
+	peak := stop()
+	growth := (peak - min(peak, base)) >> 20
+	t.Logf("heap: base %d MB, peak %d MB, growth %d MB", base>>20, peak>>20, growth)
+	if v := view(t, b.imap("alex@example.com", "pw"), "INBOX", false); len(v.uids) != 1 {
+		t.Fatalf("INBOX has %d messages: the largest message Mailflare accepts is not shown", len(v.uids))
+	}
+	if growth > 110 { // the fake's copy of each download is included
+		t.Fatalf("a 35 MB message grew the heap by %d MB", growth)
 	}
 }

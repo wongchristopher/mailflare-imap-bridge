@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -263,10 +264,12 @@ func (s *Store) EmailState(ctx context.Context) (string, error) {
 	return g.State, nil
 }
 
-// MaxDownload is the most bytes Download reads for one message (Cloudflare Email
-// Routing accepts up to 25 MiB). Several messages are read at once and each is held
-// whole in memory, so a message of any size can't be allowed through. A variable for tests.
-var MaxDownload int64 = 25 << 20
+// MaxDownload is the most bytes read for one message. It is not a limit on what users
+// may receive: Mailflare refuses inbound mail with over 25 MB of attachments, which is
+// about 34 MB of base64, so this sits well above that and only stops a server that
+// streams without end (a message is held whole in memory when handed to gluon).
+// A variable for tests.
+var MaxDownload int64 = 64 << 20
 
 // ErrMessageTooLarge means a message is bigger than MaxDownload; it was not read in full.
 var ErrMessageTooLarge = errors.New("mailflare: message larger than the bridge will hold in memory")
@@ -286,6 +289,36 @@ func (s *Store) Download(ctx context.Context, blobID string) ([]byte, error) {
 		return nil, fmt.Errorf("%w (over %d bytes)", ErrMessageTooLarge, MaxDownload)
 	}
 	return raw, nil
+}
+
+// DownloadToFile streams a message into a new file in dir while it arrives, so nothing
+// of it is held in memory, and stops at MaxDownload bytes (ErrMessageTooLarge; the
+// partial file is removed). It returns the file's path and size; the caller removes it.
+func (s *Store) DownloadToFile(ctx context.Context, blobID, dir string) (string, int64, error) {
+	body, err := s.c.Download(ctx, s.accountID, blobID)
+	if err != nil {
+		return "", 0, err
+	}
+	defer body.Close()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", 0, err
+	}
+	f, err := os.CreateTemp(dir, "dl-*")
+	if err != nil {
+		return "", 0, err
+	}
+	n, err := io.Copy(f, io.LimitReader(body, MaxDownload+1))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil && n > MaxDownload {
+		err = fmt.Errorf("%w (over %d bytes)", ErrMessageTooLarge, MaxDownload)
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		return "", 0, err
+	}
+	return f.Name(), n, nil
 }
 
 // Changes is one poll's result.

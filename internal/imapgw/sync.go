@@ -656,20 +656,36 @@ func flagSet(k known, folders map[string]Folder) imap.FlagSet {
 
 // createMessages downloads new messages (a few at a time) and creates them in
 // batches, recording each batch once gluon has it.
+//
+// Each download is written to a file in a spool directory as it arrives, so the
+// concurrent downloads hold nothing in memory and a message over the cap is cut off
+// while it is still being written. Messages are then read back one at a time and handed
+// to gluon in chunks of at most batchBytes, so memory holds a chunk plus one message.
 func (c *Connector) createMessages(ctx context.Context, s *mailflare.Store, emails []jmap.Email, progress bool, cached map[string][]byte) error {
+	spool := c.opts.StatePath + ".spool"
+	if c.opts.StatePath == "" {
+		d, err := os.MkdirTemp("", "bridge-spool-")
+		if err != nil {
+			return err
+		}
+		spool = d
+	}
+	_ = os.RemoveAll(spool) // whatever a crash left behind
+	defer os.RemoveAll(spool)
+
 	for start := 0; start < len(emails); {
 		batch := emails[start:min(start+createBatch, len(emails))]
-		raws := make([][]byte, len(batch))
+		paths := make([]string, len(batch)) // spooled download, "" for a cached message
 		errs := make([]error, len(batch))
 		sem := make(chan struct{}, downloadWorkers)
 		var wg sync.WaitGroup
 		var mu sync.Mutex
-		var held int // bytes downloaded for this batch so far
-		n := 0       // downloads started
+		var held int64 // bytes downloaded for this batch so far
+		n := 0         // downloads started
 		for i, e := range batch {
 			sem <- struct{}{}
 			mu.Lock()
-			full := held >= batchBytes
+			full := held >= int64(batchBytes)
 			mu.Unlock()
 			if full {
 				<-sem
@@ -680,18 +696,19 @@ func (c *Connector) createMessages(ctx context.Context, s *mailflare.Store, emai
 			go func() {
 				defer wg.Done()
 				defer func() { <-sem }()
-				raw, ok := cached[e.ID]
-				if !ok {
-					raw, errs[i] = s.Download(ctx, e.BlobID)
+				var size int64
+				if raw, ok := cached[e.ID]; ok {
+					size = int64(len(raw))
+				} else {
+					paths[i], size, errs[i] = s.DownloadToFile(ctx, e.BlobID, spool)
 				}
-				raws[i] = raw
 				mu.Lock()
-				held += len(raw)
+				held += size
 				mu.Unlock()
 			}()
 		}
 		wg.Wait()
-		batch, raws = batch[:n], raws[:n]
+		batch, paths = batch[:n], paths[:n]
 		start += n
 		// A message over the download cap is skipped (and logged), not retried for ever:
 		// the rest of the folder must still sync.
@@ -708,36 +725,59 @@ func (c *Connector) createMessages(ctx context.Context, s *mailflare.Store, emai
 
 		c.eng.mu.Lock()
 		folders := c.eng.st.Folders
+		c.eng.mu.Unlock()
 		var created []*imap.MessageCreated
 		var record []jmap.Email
+		loaded := 0
+		flush := func() error {
+			if err := c.apply(ctx, imap.NewMessagesCreated(true, created...)); err != nil {
+				return err
+			}
+			c.eng.mu.Lock()
+			for _, e := range record {
+				c.eng.st.Messages[e.ID], _ = c.knownOf(e, folders)
+			}
+			c.eng.mu.Unlock()
+			created, record, loaded = nil, nil, 0
+			return nil
+		}
 		for i, e := range batch {
 			if tooBig[i] {
 				continue
 			}
-			k, _ := c.knownOf(e, folders)
-			parsed, err := imap.NewParsedMessage(raws[i])
+			raw, ok := cached[e.ID]
+			if !ok {
+				var err error
+				if raw, err = os.ReadFile(paths[i]); err != nil {
+					return err
+				}
+				os.Remove(paths[i])
+			}
+			parsed, err := imap.NewParsedMessage(raw)
 			if err != nil {
-				c.log.Error("message can't be parsed; not shown", "email", e.ID, "bytes", len(raws[i]), "err", err)
+				c.log.Error("message can't be parsed; not shown", "email", e.ID, "bytes", len(raw), "err", err)
 				continue
 			}
+			c.eng.mu.Lock()
+			k, _ := c.knownOf(e, folders)
+			flags := flagSet(k, folders)
+			c.eng.mu.Unlock()
 			created = append(created, &imap.MessageCreated{
-				Message:       imap.Message{ID: imap.MessageID(e.ID), Flags: flagSet(k, folders), Date: e.ReceivedAt},
-				Literal:       raws[i],
+				Message:       imap.Message{ID: imap.MessageID(e.ID), Flags: flags, Date: e.ReceivedAt},
+				Literal:       raw,
 				MailboxIDs:    []imap.MailboxID{imap.MailboxID(k.F)},
 				ParsedMessage: parsed,
 			})
 			record = append(record, e)
+			if loaded += len(raw); loaded >= batchBytes {
+				if err := flush(); err != nil {
+					return err
+				}
+			}
 		}
-		c.eng.mu.Unlock()
-
-		if err := c.apply(ctx, imap.NewMessagesCreated(true, created...)); err != nil {
+		if err := flush(); err != nil {
 			return err
 		}
-		c.eng.mu.Lock()
-		for _, e := range record {
-			c.eng.st.Messages[e.ID], _ = c.knownOf(e, folders)
-		}
-		c.eng.mu.Unlock()
 		if progress {
 			c.log.Info("sync progress", "created", start, "of", len(emails))
 			if err := c.saveState(); err != nil {
