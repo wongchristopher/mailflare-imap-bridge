@@ -244,3 +244,52 @@ func TestSubmitRestartBeforeSentAppend(t *testing.T) {
 		t.Fatal("restart re-sent")
 	}
 }
+
+// Two sessions retrying the same unresolved message at once: both find the draft still
+// in Drafts, but only one may send it again; the other waits for that answer.
+func TestSubmitConcurrentRetries(t *testing.T) {
+	b, f := submitEnv(t)
+	f.Inject(mailflaretest.Fault{Op: "EmailSubmission/set", Drop: true})  // not sent
+	f.Inject(mailflaretest.Fault{Op: "Email/get", Status: 503, Times: 3}) // and can't be checked
+	raw := outgoing(10, true)
+	if err := sendLikeAClient(t, b, raw, 1); codeOf(err) != 451 {
+		t.Fatalf("first attempt: %v, want 451", err)
+	}
+	f.ClearFaults()
+	gate := mailflaretest.NewGate()
+	f.Inject(mailflaretest.Fault{Op: "Email/get", Phase: mailflaretest.AfterCommit, Gate: gate}) // both checks read "still in Drafts", then wait
+	errs := make(chan error, 2)
+	retry := func() { errs <- sendLikeAClient(t, b, raw, 1) }
+	go retry()
+	recv(t, "the first draft check", gate.Reached())
+	go retry()
+	for i := 0; i < 100 && gate.Arrived() < 2; i++ { // a second check would arrive at once
+		time.Sleep(5 * time.Millisecond)
+	}
+	gate.Release()
+	for range 2 {
+		if err := recv(t, "a retry", errs); err != nil {
+			t.Fatalf("retry: %v", err)
+		}
+	}
+	if n := len(f.Submissions()); n != 1 {
+		t.Fatalf("%d submissions: the message went out %d times", n, n)
+	}
+	if drafts(f) != 0 {
+		t.Fatal("draft left behind")
+	}
+}
+
+// A doubt older than its retention is forgotten at lookup, not only when another doubt
+// is added: an identical message sent days later is a new message.
+func TestDoubtExpiresAtLookup(t *testing.T) {
+	var tr doubtTracker
+	t0 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	tr.add("k", "draft1", t0)
+	if _, ok := tr.get("k", t0.Add(doubtTTL-time.Minute)); !ok {
+		t.Fatal("doubt forgotten too early")
+	}
+	if _, ok := tr.get("k", t0.Add(doubtTTL+time.Minute)); ok {
+		t.Fatal("a doubt past its retention still suppresses a send")
+	}
+}

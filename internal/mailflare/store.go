@@ -97,19 +97,21 @@ func (s *Store) mailboxes(ctx context.Context) ([]jmap.Mailbox, string, error) {
 // one: it returns those that still exist below the address's root. A folder that is
 // neither returned nor reported missing is ErrIncomplete.
 func (s *Store) FoldersStillThere(ctx context.Context, ids []string) ([]string, error) {
-	var g jmap.GetResponse[jmap.Mailbox]
-	if err := s.call(ctx, "Mailbox/get", map[string]any{"ids": ids}, &g); err != nil {
-		return nil, err
-	}
 	answered := map[string]bool{}
-	for _, id := range g.NotFound {
-		answered[id] = true
-	}
 	var there []string
-	for _, m := range g.List {
-		answered[m.ID] = true
-		if m.ParentID != nil && *m.ParentID == s.rootID {
-			there = append(there, m.ID)
+	for i := 0; i < len(ids); i += getBatch { // Mailflare's maxObjectsInGet
+		var g jmap.GetResponse[jmap.Mailbox]
+		if err := s.call(ctx, "Mailbox/get", map[string]any{"ids": ids[i:min(i+getBatch, len(ids))]}, &g); err != nil {
+			return nil, err
+		}
+		for _, id := range g.NotFound {
+			answered[id] = true
+		}
+		for _, m := range g.List {
+			answered[m.ID] = true
+			if m.ParentID != nil && *m.ParentID == s.rootID {
+				there = append(there, m.ID)
+			}
 		}
 	}
 	for _, id := range ids {
@@ -581,7 +583,9 @@ func (s *Store) afterFailedSubmit(ctx context.Context, draftsFolderID, draft str
 	sent, rerr := s.DraftSent(rctx, draft, draftsFolderID)
 	switch {
 	case rerr != nil:
-		return "", &SubmitUnknownError{DraftID: draft, Err: err}
+		// Keep both errors in the chain: if the check was refused with a 401 the password
+		// is gone, and the caller has to see that as well as the unknown outcome.
+		return "", &SubmitUnknownError{DraftID: draft, Err: errors.Join(err, rerr)}
 	case sent:
 		return "", nil
 	}

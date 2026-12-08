@@ -594,7 +594,34 @@ func (c *Connector) Submit(ctx context.Context, raw []byte, messageID, retryKey 
 			}
 		}
 	}()
-	if d, ok := c.doubts.get(retryKey); ok {
+	// An earlier attempt of this message may have gone out. One retry at a time resolves
+	// that; a concurrent retry waits for it and shares its answer.
+	var fl *flight
+	wentOut := false
+	defer func() {
+		if fl != nil {
+			c.doubts.finish(retryKey, fl, wentOut)
+		}
+	}()
+	for fl == nil {
+		d, ok := c.doubts.get(retryKey, c.now())
+		if !ok {
+			break
+		}
+		f, leader := c.doubts.join(retryKey)
+		if !leader {
+			select {
+			case <-f.done:
+				if f.sent {
+					c.log.Info("a concurrent retry of this message already went out; not sending it again")
+					return "", nil
+				}
+				continue // that retry did not send it: look again
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		fl = f
 		sent, err := s.DraftSent(ctx, d.draftID, drafts.ID)
 		if err != nil {
 			c.log.Warn("still can't tell whether an earlier attempt of this message was sent; not sending it again yet", "err", err)
@@ -602,6 +629,7 @@ func (c *Connector) Submit(ctx context.Context, raw []byte, messageID, retryKey 
 		}
 		c.doubts.remove(retryKey)
 		if sent {
+			wentOut = true
 			c.log.Info("the client retried a message Mailflare had already sent; not sending it again", "draft", d.draftID)
 			return "", nil
 		}
@@ -615,6 +643,7 @@ func (c *Connector) Submit(ctx context.Context, raw []byte, messageID, retryKey 
 		}
 		return "", c.checkAuth(err)
 	}
+	wentOut = true
 	if id != "" {
 		c.sent.add(&pendingSent{messageID: messageID, emailID: id, raw: raw, at: c.now()})
 	}

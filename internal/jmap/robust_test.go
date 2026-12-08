@@ -41,6 +41,56 @@ func TestRedirectDoesNotForwardCredentials(t *testing.T) {
 	// Mailflare's own redirect (same origin) still works: TestSessionCallDownload.
 }
 
+// A session that names an API, download or upload URL on another origin is refused
+// before any request (with the app password) goes there.
+func TestSessionURLsMustBeOurOrigin(t *testing.T) {
+	var leaked atomic.Bool
+	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		leaked.Store(true)
+	}))
+	defer evil.Close()
+	port := evil.URL[strings.LastIndex(evil.URL, ":"):]
+	for name, session := range map[string]func(self string) string{
+		"api on another host": func(string) string {
+			return `{"apiUrl":"` + evil.URL + `/jmap/api"}`
+		},
+		"api on another port": func(self string) string {
+			return `{"apiUrl":"http://127.0.0.1` + port + `/jmap/api"}`
+		},
+		"download elsewhere": func(string) string {
+			return `{"apiUrl":"/jmap/api","downloadUrl":"` + evil.URL + `/d/{accountId}/{blobId}/{name}"}`
+		},
+		"upload elsewhere": func(string) string {
+			return `{"apiUrl":"/jmap/api","uploadUrl":"` + evil.URL + `/u/{accountId}"}`
+		},
+		"event source elsewhere": func(string) string {
+			return `{"apiUrl":"/jmap/api","eventSourceUrl":"` + evil.URL + `/events"}`
+		},
+	} {
+		srv := httptest.NewServer(nil)
+		srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			io.WriteString(w, session(srv.URL))
+		})
+		_, err := New(srv.URL, "u", "app-pass").Session(context.Background())
+		srv.Close()
+		if !errors.Is(err, ErrForeignURL) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if leaked.Load() {
+		t.Fatal("a request reached another origin")
+	}
+	// Relative URLs and absolute ones on Mailflare's own origin are fine.
+	srv := httptest.NewServer(nil)
+	defer srv.Close()
+	srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"apiUrl":"/jmap/api","downloadUrl":"`+srv.URL+`/d/{accountId}/{blobId}/{name}","uploadUrl":"/u/{accountId}"}`)
+	})
+	if _, err := New(srv.URL, "u", "app-pass").Session(context.Background()); err != nil {
+		t.Fatalf("own origin: %v", err)
+	}
+}
+
 // Responses that don't fit the request are errors, never silently empty results.
 func TestMalformedResponses(t *testing.T) {
 	for name, body := range map[string]string{

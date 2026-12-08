@@ -113,6 +113,13 @@ func (c *Client) Session(ctx context.Context) (*Session, error) {
 	s.DownloadURL = c.absolute(s.DownloadURL)
 	s.UploadURL = c.absolute(s.UploadURL)
 	s.EventSourceURL = c.absolute(s.EventSourceURL)
+	// Every request to these URLs carries the app password, so a session that points
+	// them anywhere but Mailflare's own origin would hand the password to that server.
+	for name, u := range map[string]string{"apiUrl": s.APIURL, "downloadUrl": s.DownloadURL, "uploadUrl": s.UploadURL, "eventSourceUrl": s.EventSourceURL} {
+		if err := c.checkOrigin(u); err != nil {
+			return nil, fmt.Errorf("jmap session: %s: %w", name, err)
+		}
+	}
 	if s.APIURL == "" {
 		return nil, errors.New("jmap session: server returned no apiUrl")
 	}
@@ -385,6 +392,34 @@ func (c *Client) send(req *http.Request) (*http.Response, error) {
 		}
 	}
 }
+
+// checkOrigin returns ErrForeignURL unless u (empty is fine) has the scheme, host and
+// port of the configured Mailflare URL.
+func (c *Client) checkOrigin(u string) error {
+	if u == "" {
+		return nil
+	}
+	base, err := url.Parse(c.BaseURL)
+	if err != nil {
+		return err
+	}
+	got, err := url.Parse(u)
+	if err != nil || got.Scheme != base.Scheme || !strings.EqualFold(got.Host, base.Host) {
+		return fmt.Errorf("%w: %s", ErrForeignURL, redact(u))
+	}
+	return nil
+}
+
+// redact keeps a URL's origin and path for an error message, dropping credentials and query.
+func redact(u string) string {
+	if p, err := url.Parse(u); err == nil {
+		return p.Scheme + "://" + p.Host + p.Path
+	}
+	return "(unparseable URL)"
+}
+
+// ErrForeignURL means Mailflare's session named a URL on another origin.
+var ErrForeignURL = errors.New("jmap: session URL on another origin refused")
 
 // ErrForeignRedirect means Mailflare redirected a request elsewhere than its own origin.
 var ErrForeignRedirect = errors.New("jmap: redirect to another origin refused")
