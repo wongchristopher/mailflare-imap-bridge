@@ -1,0 +1,39 @@
+name: Bug report
+description: Something does not work with a mail app, or the bridge misbehaves
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not paste real mail addresses, host names, app passwords, webhook secrets or message contents.** Replace them with placeholders such as `you@example.com`. Report security problems privately (see the link on the previous page), not here.
+  - type: input
+    id: version
+    attributes:
+      label: Bridge version
+      description: "`docker compose exec bridge wget -qO- http://127.0.0.1:8080/healthz`, or the image tag"
+    validations:
+      required: true
+  - type: input
+    id: app
+    attributes:
+      label: Mail app and version
+      description: For example Thunderbird 128, Apple Mail on iOS 18, mbsync 1.5
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log lines around the problem
+      description: "`docker compose logs --tail=200 bridge` (check them for addresses and secrets first)"
+      render: text
+  - type: textarea
+    id: setup
+    attributes:
+      label: How it is deployed
+      description: Docker or Compose, which host and architecture, built-in certificates (ACME) or your own, webhook on or off. No host names.
