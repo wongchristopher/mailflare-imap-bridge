@@ -1,6 +1,8 @@
 name: release-dry-run
 # Runs the release workflow's steps (qemu, buildx, registry login, tags and labels, and the amd64 + arm64 build)
 # without pushing, so a break in them shows up on the pull request and not when a version tag is pushed.
+# Each platform is built on a runner of its own architecture: the release builds arm64 under qemu emulation,
+# which takes ~15+ minutes because of the cgo compile, and what this checks is the steps, not the emulation.
 # Only on changes that could affect that path. Not a required check (a required check that skips would block
 # merging), so treat a red result here as "do not merge".
 on:
@@ -24,7 +26,16 @@ concurrency:
 
 jobs:
   release-dry-run:
-    runs-on: ubuntu-latest
+    name: release-dry-run (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-qemu-action@v3
@@ -45,12 +56,10 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ matrix.platform }}
           push: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: VERSION=dry-run
-          cache-from: |
-            type=gha
-            type=gha,scope=dry-run
-          cache-to: type=gha,mode=max,scope=dry-run
+          cache-from: type=gha,scope=dry-run-${{ matrix.platform }}
+          cache-to: type=gha,mode=max,scope=dry-run-${{ matrix.platform }}
