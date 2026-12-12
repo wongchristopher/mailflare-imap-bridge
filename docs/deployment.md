@@ -46,7 +46,18 @@ its data volume and renews it automatically. To practise first without rate limi
 
 **2. Your own files.** Put `fullchain.pem` and `privkey.pem` in a `tls` folder next to `docker-compose.yml` (a
 certificate from certbot, acme.sh, your own CA, or a self-made one for `localhost`). Renewed files are picked up
-within an hour without a restart. The files must be readable by user id 10001 (`chmod 644`).
+within an hour without a restart. The container runs as user id 10001, so it must be able to read both files, but nobody else should be able to read
+the private key. Keep `fullchain.pem` world-readable (`chmod 644`; it is public) and give the key to that user:
+
+```sh
+sudo chown 10001:10001 tls/privkey.pem
+sudo chmod 600 tls/privkey.pem
+```
+
+Do not `chmod 644` the key: that lets every user on the host read it. With certbot, copy the files out of
+`/etc/letsencrypt/live/<name>/` (those are links to `archive/`) into `tls/` and apply the same ownership in your
+renewal hook. On Docker Desktop and Colima, file ownership is not passed into the VM, so the container can read the
+key either way; keep it `600` on the host.
 
 ### A web server already uses port 80
 

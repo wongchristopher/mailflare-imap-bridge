@@ -14,7 +14,7 @@ to Mailflare for you. ([Why is a bridge needed?](#why-is-a-bridge-needed))
 
 > **Unofficial.** This is a community project. It is not made, endorsed or supported by the Mailflare project.
 
-- **Small.** About 20 to 50 MB of memory and almost no CPU. A cheap VPS or a Raspberry Pi is plenty.
+- **Small.** About 20 to 50 MB of memory once synced (more while a large mailbox is first copied; see [Sizing](docs/deployment.md#sizing)) and almost no CPU. A cheap VPS or a Raspberry Pi is plenty.
 - **Private.** The bridge never stores your Mailflare password. Mail apps sign in with a Mailflare *app password*
   that the bridge only checks against Mailflare and keeps in memory.
 - **Fast.** Optionally, Mailflare tells the bridge when mail arrives, so it shows up in your app within a second.
@@ -178,7 +178,10 @@ mkdir tls
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/tls:/out" alpine/openssl req -x509 \
   -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 825 -subj "/CN=localhost" \
   -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" -keyout /out/privkey.pem -out /out/fullchain.pem
-chmod 644 tls/*.pem
+chmod 644 tls/fullchain.pem   # the certificate is public; the private key stays 600 (owner only)
+# Linux only: the container runs as user 10001, so hand it the key. On macOS and Windows (Docker Desktop, Colima)
+# the key is already readable inside the container and you can skip this line.
+sudo chown 10001:10001 tls/privkey.pem
 
 # keep the bridge reachable from this computer only
 printf 'BIND_ADDR=127.0.0.1\nACME_HTTP_BIND=127.0.0.1:1080\n' > .env
