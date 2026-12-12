@@ -7,6 +7,10 @@ updates:
     groups:
       go-minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      # Pinned to a specific commit on purpose: the bridge needs gluon changes that no tagged release has, so
+      # Dependabot's "latest release" would be a downgrade. Move it by hand (go get github.com/ProtonMail/gluon@<commit>).
+      - dependency-name: github.com/ProtonMail/gluon
   - package-ecosystem: docker
     directory: /
     schedule:
