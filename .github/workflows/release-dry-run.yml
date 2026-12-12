@@ -18,8 +18,12 @@ permissions:
   contents: read
   packages: read
 
+concurrency:
+  group: release-dry-run-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  image:
+  release-dry-run:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
