@@ -13,7 +13,7 @@ RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w -X main.version=${VERSION}"
  && CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/jmapprobe ./cmd/jmapprobe
 
 # ---- run ----
-FROM alpine:3.22
+FROM alpine:3.25
 RUN apk add --no-cache ca-certificates tzdata \
  && adduser -D -H -u 10001 bridge \
  && mkdir -p /data /tls && chown bridge:bridge /data
