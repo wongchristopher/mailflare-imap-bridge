@@ -17,6 +17,16 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
 
+  vulncheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Known vulnerabilities in the code that is actually called
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
   image:
     runs-on: ubuntu-latest
     steps:
