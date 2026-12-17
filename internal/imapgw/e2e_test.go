@@ -160,9 +160,9 @@ func TestEndToEnd(t *testing.T) {
 	if e, _ := f.Email(ids[1]); !e.Flagged {
 		t.Fatal("\\Flagged not written to Mailflare")
 	}
-	// Refusals: COPY, and a MOVE Mailflare can't do (into Drafts). Nothing changes.
-	if _, err := cl.Copy(imap.UIDSetNum(uids["m2@example.org"]), "Archive").Wait(); err == nil {
-		t.Fatal("COPY accepted")
+	// Refusals: COPY into Sent, and a MOVE Mailflare can't do (into Drafts). Nothing changes.
+	if _, err := cl.Copy(imap.UIDSetNum(uids["m2@example.org"]), "Sent").Wait(); err == nil {
+		t.Fatal("COPY into Sent accepted")
 	}
 	if _, err := cl.Move(imap.UIDSetNum(uids["m2@example.org"]), "Drafts").Wait(); err == nil {
 		t.Fatal("MOVE into Drafts accepted")

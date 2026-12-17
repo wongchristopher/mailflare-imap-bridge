@@ -234,7 +234,9 @@ once, push-style updates in apps that use IMAP IDLE.
 - Mailflare has no nested folders, so your mail app shows a flat list. A folder that has the same name as a built-in
   one (for example your own folder called "Trash") appears as `u.Trash`.
 - Only the read and starred flags are kept; other flags (like "answered" or colored flags) stay in your app only.
-- IMAP `COPY` is refused (Mailflare cannot copy a message). Moving works.
+- A message lives in exactly one folder, so IMAP `COPY` into a folder is done as a move. Apps that move mail with
+  `COPY` + delete (many do) work; an app that really wants to keep a copy in both places ends up with a move. `COPY` into
+  Sent or Drafts is refused.
 - You can only save drafts into Drafts. Apps that "archive by copying to a local folder" will fail to upload.
 - Changes you make in Mailflare's web page reach your apps within a minute (or the poll interval you set).
 - A From address that is not the account's own address is refused when sending.
