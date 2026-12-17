@@ -337,3 +337,58 @@ func TestAppendDrafts(t *testing.T) {
 		t.Error("11 MiB draft accepted")
 	}
 }
+
+// Some mail apps delete with COPY to Trash, then \Deleted + EXPUNGE on the original.
+// The copy is a move in Mailflare; the expunge finds the message already in Trash.
+func TestDeleteByCopyToTrash(t *testing.T) {
+	e := newWriteEnv(t)
+	if _, err := e.cl.Select("INBOX", nil).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	uid := e.uid("m0@example.org")
+	if _, err := e.cl.Copy(imap.UIDSetNum(uid), "Trash").Wait(); err != nil {
+		t.Fatalf("COPY to Trash: %v", err)
+	}
+	if m, _ := e.f.Email(e.ids[0]); m.Mailbox != "1-trash" {
+		t.Fatalf("Mailflare has it in %s", m.Mailbox)
+	}
+	if err := e.cl.Store(imap.UIDSetNum(uid), &imap.StoreFlags{Op: imap.StoreFlagsAdd, Silent: true, Flags: []imap.Flag{imap.FlagDeleted}}, nil).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.cl.UIDExpunge(imap.UIDSetNum(uid)).Close(); err != nil {
+		t.Fatalf("EXPUNGE: %v", err)
+	}
+	if m, ok := e.f.Email(e.ids[0]); !ok || m.Mailbox != "1-trash" {
+		t.Fatalf("after expunge: %+v %v (must still be in Trash, not destroyed)", m, ok)
+	}
+	e.poll()
+	if e.count("INBOX") != 2 || e.count("Trash") != 1 {
+		t.Fatalf("after poll: inbox %d, trash %d", e.count("INBOX"), e.count("Trash"))
+	}
+
+	// COPY into any other folder files the message there the same way; Sent and
+	// Drafts stay refused.
+	if _, err := e.cl.Select("INBOX", nil).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.cl.Copy(imap.UIDSetNum(e.uid("m1@example.org")), "Sent").Wait(); err == nil {
+		t.Fatal("COPY to Sent accepted")
+	}
+	if m, _ := e.f.Email(e.ids[1]); m.Mailbox != "1-inbox" {
+		t.Fatal("refused COPY changed Mailflare")
+	}
+	uid = e.uid("m1@example.org")
+	if _, err := e.cl.Copy(imap.UIDSetNum(uid), "Archive").Wait(); err != nil {
+		t.Fatalf("COPY to Archive: %v", err)
+	}
+	if err := e.cl.Store(imap.UIDSetNum(uid), &imap.StoreFlags{Op: imap.StoreFlagsAdd, Silent: true, Flags: []imap.Flag{imap.FlagDeleted}}, nil).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.cl.UIDExpunge(imap.UIDSetNum(uid)).Close(); err != nil {
+		t.Fatal(err)
+	}
+	e.poll()
+	if m, _ := e.f.Email(e.ids[1]); m.Mailbox != "1-archive" || e.count("INBOX") != 1 || e.count("Archive") != 1 {
+		t.Fatalf("archive by COPY: %s inbox %d archive %d", m.Mailbox, e.count("INBOX"), e.count("Archive"))
+	}
+}

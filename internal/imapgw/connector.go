@@ -313,11 +313,13 @@ func (c *Connector) checkAuth(err error) error {
 	return err
 }
 
-func (c *Connector) MarkMessagesSeen(ctx context.Context, _ connector.IMAPStateWrite, ids []imap.MessageID, seen bool) error {
+func (c *Connector) MarkMessagesSeen(ctx context.Context, _ connector.IMAPStateWrite, ids []imap.MessageID, seen bool) (err error) {
+	defer c.traceOp("seen", &err, "count", len(ids), "on", seen)
 	return c.setKeyword(ctx, ids, "$seen", kSeen, seen)
 }
 
-func (c *Connector) MarkMessagesFlagged(ctx context.Context, _ connector.IMAPStateWrite, ids []imap.MessageID, flagged bool) error {
+func (c *Connector) MarkMessagesFlagged(ctx context.Context, _ connector.IMAPStateWrite, ids []imap.MessageID, flagged bool) (err error) {
+	defer c.traceOp("flagged", &err, "count", len(ids), "on", flagged)
 	return c.setKeyword(ctx, ids, "$flagged", kFlagged, flagged)
 }
 
@@ -345,7 +347,8 @@ func (c *Connector) setKeyword(ctx context.Context, ids []imap.MessageID, keywor
 // CreateMailbox makes a user folder directly under the address (Mailflare has no
 // nesting). The names INBOX, Sent, Drafts, Archive, Junk and Trash belong to the
 // system folders.
-func (c *Connector) CreateMailbox(ctx context.Context, _ connector.IMAPStateWrite, name []string) (imap.Mailbox, error) {
+func (c *Connector) CreateMailbox(ctx context.Context, _ connector.IMAPStateWrite, name []string) (mb imap.Mailbox, err error) {
+	defer c.traceOp("create folder", &err, "name", strings.Join(name, "/"))
 	s, err := c.Store()
 	if err != nil {
 		return imap.Mailbox{}, err
@@ -379,7 +382,8 @@ func (c *Connector) nameTaken(name, except string) bool {
 }
 
 // UpdateMailboxName renames a user folder. System folders are fixed.
-func (c *Connector) UpdateMailboxName(ctx context.Context, _ connector.IMAPStateWrite, id imap.MailboxID, newName []string) error {
+func (c *Connector) UpdateMailboxName(ctx context.Context, _ connector.IMAPStateWrite, id imap.MailboxID, newName []string) (err error) {
+	defer c.traceOp("rename folder", &err, "from", c.folderLabel(string(id)), "to", strings.Join(newName, "/"))
 	s, err := c.Store()
 	if err != nil {
 		return err
@@ -399,7 +403,8 @@ func (c *Connector) UpdateMailboxName(ctx context.Context, _ connector.IMAPState
 }
 
 // DeleteMailbox removes an empty user folder; Mailflare refuses a non-empty one.
-func (c *Connector) DeleteMailbox(ctx context.Context, _ connector.IMAPStateWrite, id imap.MailboxID) error {
+func (c *Connector) DeleteMailbox(ctx context.Context, _ connector.IMAPStateWrite, id imap.MailboxID) (err error) {
+	defer c.traceOp("delete folder", &err, "folder", c.folderLabel(string(id)))
 	s, err := c.Store()
 	if err != nil {
 		return err
@@ -444,7 +449,8 @@ const maxUpload = 10 << 20
 // one. Everywhere else it is refused: Mailflare imports only into Drafts. The one
 // exception is Sent, which accepts the mail app's copy of a message the bridge itself
 // submitted (see sent.go).
-func (c *Connector) CreateMessage(ctx context.Context, _ connector.IMAPStateWrite, mbox imap.MailboxID, literal []byte, flags imap.FlagSet, date time.Time) (imap.Message, []byte, error) {
+func (c *Connector) CreateMessage(ctx context.Context, _ connector.IMAPStateWrite, mbox imap.MailboxID, literal []byte, flags imap.FlagSet, date time.Time) (m imap.Message, lit []byte, err error) {
+	defer c.traceOp("append", &err, "to", c.folderLabel(string(mbox)), "bytes", len(literal))
 	s, err := c.Store()
 	if err != nil {
 		return imap.Message{}, nil, err
@@ -479,14 +485,32 @@ func (c *Connector) CreateMessage(ctx context.Context, _ connector.IMAPStateWrit
 }
 
 // AddMessagesToMailbox is COPY: a Mailflare message lives in exactly one folder, so a
-// copy can't be real. Refused.
-func (c *Connector) AddMessagesToMailbox(context.Context, connector.IMAPStateWrite, []imap.MessageID, imap.MailboxID) error {
-	return connector.ErrOperationNotAllowed
+// copy can't be real. So it is done as a move: mail apps that don't
+// use MOVE file a message with COPY to the target, then \Deleted and EXPUNGE on the
+// original (delete, junk, archive, any folder). The message is moved at once; the
+// EXPUNGE that follows finds it there already (RemoveMessagesFromMailbox). Into Sent
+// and Drafts it is refused: Mailflare can't file mail there.
+func (c *Connector) AddMessagesToMailbox(ctx context.Context, _ connector.IMAPStateWrite, ids []imap.MessageID, to imap.MailboxID) (err error) {
+	defer c.traceOp("copy", &err, "count", len(ids), "to", c.folderLabel(string(to)))
+	dest, ok := c.folder(string(to))
+	if !ok || dest.Role == "sent" || dest.Role == "drafts" {
+		return connector.ErrOperationNotAllowed
+	}
+	s, err := c.Store()
+	if err != nil {
+		return err
+	}
+	if err := s.MoveEmails(ctx, idStrings(ids), dest.ID); err != nil {
+		return c.writeErr("copy", err)
+	}
+	c.noteMoved(ids, dest.ID)
+	return nil
 }
 
 // MoveMessages moves emails to another folder. Mailflare keeps the email ID, so the
 // message keeps its identity; returning true tells gluon the move is done remotely.
-func (c *Connector) MoveMessages(ctx context.Context, _ connector.IMAPStateWrite, ids []imap.MessageID, from, to imap.MailboxID) (bool, error) {
+func (c *Connector) MoveMessages(ctx context.Context, _ connector.IMAPStateWrite, ids []imap.MessageID, from, to imap.MailboxID) (done bool, err error) {
+	defer c.traceOp("move", &err, "count", len(ids), "from", c.folderLabel(string(from)), "to", c.folderLabel(string(to)))
 	s, err := c.Store()
 	if err != nil {
 		return false, err
@@ -508,7 +532,8 @@ func (c *Connector) MoveMessages(ctx context.Context, _ connector.IMAPStateWrite
 // RemoveMessagesFromMailbox is EXPUNGE (or the delete half of a client's own
 // move): Mailflare deletes permanently from Trash and Drafts, and everywhere else
 // moves to Trash first, as its own delete does.
-func (c *Connector) RemoveMessagesFromMailbox(ctx context.Context, _ connector.IMAPStateWrite, ids []imap.MessageID, mbox imap.MailboxID) error {
+func (c *Connector) RemoveMessagesFromMailbox(ctx context.Context, _ connector.IMAPStateWrite, ids []imap.MessageID, mbox imap.MailboxID) (err error) {
+	defer c.traceOp("expunge", &err, "count", len(ids), "from", c.folderLabel(string(mbox)))
 	s, err := c.Store()
 	if err != nil {
 		return err
@@ -516,6 +541,12 @@ func (c *Connector) RemoveMessagesFromMailbox(ctx context.Context, _ connector.I
 	from, ok := c.folder(string(mbox))
 	if !ok {
 		return connector.ErrOperationNotAllowed
+	}
+	// Messages already filed in another folder (a COPY to Trash moved them there
+	// first) are done: gluon only has to drop its copy in this folder.
+	ids = c.stillIn(ids, from.ID)
+	if len(ids) == 0 {
+		return nil
 	}
 	if from.Role == "trash" || from.Role == "drafts" {
 		if err := s.DestroyEmails(ctx, idStrings(ids)); err != nil {
@@ -534,6 +565,20 @@ func (c *Connector) RemoveMessagesFromMailbox(ctx context.Context, _ connector.I
 	// Trash the next poll creates them there.
 	c.forgetMessages(ids)
 	return nil
+}
+
+// stillIn returns the messages we don't know to have left folder: those that
+// are recorded in it, and those we have no record of.
+func (c *Connector) stillIn(ids []imap.MessageID, folder string) []imap.MessageID {
+	c.eng.mu.Lock()
+	defer c.eng.mu.Unlock()
+	var out []imap.MessageID
+	for _, id := range ids {
+		if k, ok := c.eng.st.Messages[string(id)]; !ok || k.F == folder {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 func idStrings(ids []imap.MessageID) []string {
@@ -557,6 +602,31 @@ func (c *Connector) writeErr(what string, err error) error {
 	}
 	c.log.Error(what+" failed", "err", err)
 	return err
+}
+
+// traceOp logs a write a mail app asked for, with how it ended, so that "delete
+// doesn't work" can be answered from the log: which command reached the bridge,
+// which folders, how many messages, and whether it was done, refused or failed.
+// Use it as: defer c.traceOp("move", &err, "from", a, "to", b)
+func (c *Connector) traceOp(op string, errp *error, attrs ...any) {
+	attrs = append(attrs, "op", op)
+	if *errp != nil {
+		c.log.Info("imap write failed", append(attrs, "err", *errp)...)
+		return
+	}
+	c.log.Info("imap write", attrs...)
+}
+
+// folderLabel names a folder for the log: its role or name, never the raw ID alone.
+func (c *Connector) folderLabel(id string) string {
+	f, ok := c.folder(id)
+	if !ok {
+		return "unknown:" + id
+	}
+	if f.Role != "" {
+		return f.Role
+	}
+	return strings.Join(f.Name, "/")
 }
 
 var _ connector.Connector = (*Connector)(nil)
