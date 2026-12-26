@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ---- build ----
-FROM golang:1.26-alpine AS build
+FROM golang:1.27-alpine AS build
 # The IMAP engine (gluon) stores mail in SQLite through cgo, so a C toolchain is needed.
 ARG VERSION=dev
 RUN apk add --no-cache build-base git
